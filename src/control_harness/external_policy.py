@@ -224,7 +224,130 @@ def project_actions(raw_actions,previous_action=None,action_constraints=None):
     return np.maximum(np.minimum(raw,high),low)
 
 
-class ExternalPolicy(nn.Module):
+class _PolicyRow:
+    def _prepare_row(self, features, feature_labels, buffers):
+        if feature_labels is not None and tuple(feature_labels) != self._row_labels:
+            raise ContractError('Provided feature labels/order differ')
+        if features.shape != (self.input_dim,):
+            raise ContractError('features have invalid vector shape')
+        with np.errstate(over='ignore', invalid='ignore'):
+            scaled = (features - buffers['X_location']) / buffers['X_scale']
+        if not np.isfinite(scaled).all():
+            raise ContractError('Policy features or normalized inputs are nonfinite')
+        return scaled
+
+    def _forward_row(self, scaled, buffers):
+        output = self._row_network(scaled)
+        with np.errstate(over='ignore', invalid='ignore'):
+            raw = output * buffers['y_scale'] + buffers['y_location']
+        if not np.isfinite(raw).all():
+            raise ContractError('Policy raw action is nonfinite; projection cannot hide a failed network')
+        return raw
+
+    def _project_row(self, raw, previous, buffers):
+        low, high = buffers['action_low'], buffers['action_high']
+        if raw.size == 1:
+            if previous is not None and (previous.shape != raw.shape or not math.isfinite(previous.item())):
+                raise ContractError('Actual previous action must be a finite vector matching the raw action')
+            lower, upper = low.item(), high.item()
+            if self.rate_enabled:
+                if previous is None:
+                    raise ContractError('Rate-constrained policy requires actual previous applied action; no implicit zero')
+                prior = previous.item()
+                if prior < lower - 1e-12 or prior > upper + 1e-12:
+                    raise ContractError('Actual previous action violates amplitude bounds')
+                lower = max(lower, prior + buffers['rate_low'].item())
+                upper = min(upper, prior + buffers['rate_high'].item())
+                if lower > upper:
+                    raise ContractError('Amplitude/rate intersection is empty; no silent fallback')
+            raw[0] = max(min(raw.item(), upper), lower)
+            return raw
+        if previous is not None:
+            if previous.shape != raw.shape or not np.isfinite(previous).all():
+                raise ContractError('Actual previous action must be a finite vector matching the raw action')
+        if self.rate_enabled:
+            if previous is None:
+                raise ContractError('Rate-constrained policy requires actual previous applied action; no implicit zero')
+            if np.any(previous < low - 1e-12) or np.any(previous > high + 1e-12):
+                raise ContractError('Actual previous action violates amplitude bounds')
+            low = np.maximum(low, previous + buffers['rate_low'])
+            high = np.minimum(high, previous + buffers['rate_high'])
+            if np.any(low > high):
+                raise ContractError('Amplitude/rate intersection is empty; no silent fallback')
+        return np.maximum(np.minimum(raw, high), low)
+
+
+class FrozenNumpyController(_PolicyRow):
+    """Independent CPU float64 snapshot for one assembled feature row per control tick."""
+
+    def __init__(self, policy):
+        if not policy._row_dispatch_supported():
+            raise ContractError('Freeze requires an ordinary external MLP without custom forward dispatch or hooks')
+        self.input_dim = policy.input_dim
+        self.rate_enabled = policy.rate_enabled
+        self._row_labels = tuple(policy.layout['feature_labels'])
+        widths = [policy.input_dim, *policy.config['hidden_dims'], policy.output_dim]
+        activations = {'tanh':nn.Tanh, 'relu':nn.ReLU, 'silu':nn.SiLU}
+        self._activation = policy.config['activation']
+        network = tuple(policy.network)
+        if len(network) != 2 * len(widths) - 3:
+            raise ContractError('Frozen Actor layer count differs from the declared MLP')
+
+        def snapshot(tensor, shape):
+            if tensor is None or tensor.device.type != 'cpu' or tensor.dtype != torch.float64 or tensor.shape != shape:
+                raise ContractError('Frozen Actor needs declared CPU float64 weights and buffers of matching shape')
+            array = tensor.detach().resolve_neg().numpy().copy()
+            if not np.isfinite(array).all():
+                raise ContractError('Frozen Actor weights, scales and bounds must be finite')
+            array.setflags(write=False)
+            return array
+
+        layers = []
+        for i,(left,right) in enumerate(zip(widths,widths[1:])):
+            layer = network[2*i]
+            if type(layer) is not nn.Linear or (2*i+1 < len(network) and type(network[2*i+1]) is not activations[self._activation]):
+                raise ContractError('Frozen Actor layers must match the declared Linear/activation sequence')
+            layers.append((snapshot(layer.weight,(right,left)).T, snapshot(layer.bias,(right,))))
+        self._hidden = tuple(layers[:-1])
+        self._output = layers[-1]
+        self._buffers = {name:snapshot(tensor,(self.input_dim if name.startswith('X_') else policy.output_dim,))
+                         for name,tensor in policy.named_buffers(recurse=False)}
+        buffers = self._buffers
+        if (np.any(buffers['X_scale'] <= 0) or np.any(buffers['y_scale'] <= 0)
+                or np.any(buffers['action_low'] >= buffers['action_high'])
+                or (self.rate_enabled and np.any(buffers['rate_low'] >= buffers['rate_high']))):
+            raise ContractError('Frozen Actor requires positive scales and ordered action and rate bounds')
+
+    def _row_network(self, scaled):
+        x = scaled
+        for weight, bias in self._hidden:
+            x = x @ weight + bias
+            if self._activation == 'tanh':
+                np.tanh(x, out=x)
+            elif self._activation == 'relu':
+                np.maximum(x, 0., out=x)
+            else:
+                # x * sigmoid(x) using exp(-abs(x)) on both signs.
+                z = np.exp(-np.abs(x))
+                x *= np.where(x >= 0., 1., z) / (1. + z)
+        weight, bias = self._output
+        return x @ weight + bias
+
+    def predict(self, features, previous_action=None, feature_labels=None):
+        if type(features) is not np.ndarray or features.dtype != np.float64 or features.ndim != 1:
+            raise ContractError('Frozen Actor expects one CPU float64 NumPy feature vector')
+        if previous_action is not None and (type(previous_action) is not np.ndarray or previous_action.dtype != np.float64
+                                            or previous_action.ndim != 1):
+            raise ContractError('Frozen Actor expects the actual previous action as a CPU float64 NumPy vector')
+        scaled = self._prepare_row(features,feature_labels,self._buffers)
+        raw = self._forward_row(scaled,self._buffers)
+        return self._project_row(raw,previous_action,self._buffers)
+
+    def reset(self):
+        return {'hidden_state':'none','history':'caller_managed; no implicit priming'}
+
+
+class ExternalPolicy(_PolicyRow, nn.Module):
     def __init__(self,directory):
         super().__init__();self.root=Path(directory).resolve(strict=True)
         manifest=_read_json(self.root/'policy_manifest.json');_verify_files(self.root,manifest)
@@ -255,6 +378,7 @@ class ExternalPolicy(nn.Module):
         self.rate_enabled=rate is not None
         if rate is not None:
             self.register_buffer('rate_low',torch.as_tensor(rate[:,0],dtype=torch.float64));self.register_buffer('rate_high',torch.as_tensor(rate[:,1],dtype=torch.float64))
+        self._row_labels = tuple(layout['feature_labels'])
         self.decisions=0;self.eval()
 
     def _tensor(self,value,width,label):
@@ -300,7 +424,52 @@ class ExternalPolicy(nn.Module):
     def predict_raw(self,features,feature_labels=None):
         with torch.no_grad():return self.raw_forward(features,feature_labels).detach().cpu().numpy().copy()
 
+    def freeze_numpy_controller(self):
+        """Snapshot current parameters once; later Tensor updates require a new snapshot."""
+        return FrozenNumpyController(self)
+
+    def _row_views(self):
+        with torch.no_grad():
+            return {name:tensor.resolve_neg().numpy() for name,tensor in self._buffers.items()}
+
+    def _row_dispatch_supported(self):
+        registry = nn.modules.module
+        if registry._global_forward_hooks or registry._global_forward_pre_hooks:
+            return False
+        network = self.network
+        if type(network) is not nn.Sequential:
+            return False
+        return not any(module._forward_hooks or module._forward_pre_hooks or 'forward' in vars(module)
+                       for module in (self, network, *network))
+
+    def _row_network(self, scaled):
+        # Keep the original float64 Linear/activation kernels, their evaluation order
+        # and current Parameters, including weights changed by a PGAC update or reload.
+        output = torch.from_numpy(scaled)
+        for layer in self.network:
+            if type(layer) is nn.Linear:
+                parameters = layer._parameters
+                output = nn.functional.linear(output, parameters['weight'], parameters['bias'])
+            else:
+                output = layer.forward(output)
+        return output.detach().numpy()
+
     def predict(self,features,previous_action=None,feature_labels=None):
+        # The physical controller supplies one CPU float64 NumPy row per decision.
+        # Tensor callers (including differentiation), batching and other input types
+        # keep the general Torch contract. A row cannot exceed the verified MLP widths.
+        location = self._buffers['X_location']
+        if (type(features) is np.ndarray and features.ndim == 1 and features.dtype == np.float64
+                and features.strides[0] >= 0 and location.device.type == 'cpu'
+                and location.dtype == torch.float64
+                and (previous_action is None or (type(previous_action) is np.ndarray
+                     and previous_action.dtype == np.float64 and previous_action.ndim == 1
+                     and previous_action.strides[0] >= 0)) and self._row_dispatch_supported()):
+            buffers = self._row_views()
+            scaled = self._prepare_row(features, feature_labels, buffers)
+            with torch.no_grad():
+                raw = self._forward_row(scaled, buffers)
+            return self._project_row(raw, previous_action, buffers)
         with torch.no_grad():return self(features,previous_action,feature_labels).detach().cpu().numpy().copy()
 
     def project_actions(self,raw_actions,previous_action=None):

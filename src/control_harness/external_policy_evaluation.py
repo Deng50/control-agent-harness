@@ -173,14 +173,18 @@ def _feature_vector(columns,observation,reference,disturbance,previous):
 
 
 class _PolicyAdapter:
-    def __init__(self,model,spec,columns):self.model,self.spec,self.columns=model,spec,columns;self.count=0
+    def __init__(self,model,spec,columns):
+        self.model,self.spec,self.columns=model,spec,columns
+        self.controls = ModelInterface.parse(spec['interface']).controls
+        bounds = spec.get('input_rate_bounds')
+        self.rate_bounds = None if bounds is None else np.asarray(bounds, dtype=np.float64)
+        self.count = 0
     def reset(self):self.count=0;self.model.reset() if hasattr(self.model,'reset') else None
     def act(self,observation,reference,disturbance,previous):
         features=_feature_vector(self.columns,observation,reference,disturbance,previous)
-        with torch.no_grad():action=self.model(torch.as_tensor(features,dtype=torch.float64),previous_action=torch.as_tensor(previous,dtype=torch.float64)).detach().cpu().numpy()
-        i=ModelInterface.parse(self.spec['interface']);action=_bounded(action,i.controls,'imitation action')
-        if self.spec.get('input_rate_bounds') is not None:
-            rate=np.asarray(self.spec['input_rate_bounds']);delta=action-previous
+        action = _bounded(self.model.predict(features,previous_action=previous),self.controls,'imitation action')
+        if self.rate_bounds is not None:
+            rate=self.rate_bounds;delta=action-previous
             if np.any(delta<rate[:,0]-1e-12) or np.any(delta>rate[:,1]+1e-12):raise ContractError('Imitation action increment violates its inherited constraints')
         self.count+=1
         return action,{'status':'ok','controller':'imitation','memory_before':{'count':self.count-1},'memory_after':{'count':self.count},'autonomous_own_previous_action':True}

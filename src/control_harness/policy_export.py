@@ -116,7 +116,7 @@ def _write(path,value):
 
 def _runtime_source():
     functions=[runtime._read_json,runtime._numeric,runtime._effective_deployment_mapping,runtime._feature_layout,runtime._policy_metadata,runtime._verify_files,runtime.project_actions,
-        runtime.ExternalPolicy,runtime.load_external_policy]
+        runtime._PolicyRow,runtime.FrozenNumpyController,runtime.ExternalPolicy,runtime.load_external_policy]
     return ('"""Standalone external policy: NumPy + Torch; no Harness or original source."""\n'
         'from __future__ import annotations\nimport hashlib\nimport json\nimport math\nfrom pathlib import Path\nimport numpy as np\nimport torch\nfrom torch import nn\nContractError=ValueError\n\n'
         +inspect.getsource(validate_network_config)+'\n'+inspect.getsource(build_supervised_network)+'\n'
@@ -239,6 +239,17 @@ def _export_external_policy_state(root,state,settings,data,scaler,action_constra
             'Inference: scale raw X with training-only X.location/X.scale; apply the actual frozen MLP; inverse-scale y into action units; project onto amplitude and per-control-update rate bounds. Rate projection requires actual previous applied action in target/Plant order, with exactly the same batch shape. No implicit zero or broadcast is used. Clamped directions can have zero input gradient.\n\n'
             'Runtime APIs: predict_raw/features -> raw NumPy actions; predict(features,previous_action) -> projected NumPy actions; raw_forward and forward keep Torch input gradients while weights are frozen. project_actions projects saved predictions without another NN forward. reset clears diagnostic call count only: the MLP has no hidden state. Physical act(x,reference,disturbance,previous) is available only for a validated current state-observation mapping. Other mappings must use assembled features. The evaluator holds actions for the declared Plant subticks; policy inference does not advance a Plant.\n\n'
             'See policy.json for scope, data_interface.json for roles/units/columns, action_constraints.json for explicit bounds, physical_context.json for optional Plant context, and policy_manifest.json for member SHA256 and MATLAB support. Export itself does not train/evaluate a controller or establish stability, timing on target hardware, extrapolation validity or a performance improvement.\n')
+        readme += (
+            '\nLow-latency single-row CPU deployment\n\n'
+            'Create a float64 NumPy snapshot once after choosing the weights. Pass one assembled feature vector '
+            'and the actual previous applied action on each tick. Batches and gradient-based training use ExternalPolicy.\n\n'
+            '```python\nfrom policy_runtime import load_external_policy\n'
+            'policy = load_external_policy(bundle_directory)\ncontroller = policy.freeze_numpy_controller()\n'
+            '# Inside the control loop; both arguments are one-dimensional float64 NumPy arrays.\n'
+            'action = controller.predict(features, previous_action=actual_previous_action)\n```\n\n'
+            'The snapshot is independent of subsequent weight updates. The NumPy and Torch float64 matrix/activation '
+            'kernels can differ by rounding. Verify action and trajectory tolerances on your own plant and measure '
+            'controller latency on your deployment hardware.\n')
         (temporary/'README.md').write_text(readme,encoding='utf-8')
         files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in temporary.iterdir()}
         manifest={'schema_version':1,'kind':'control-external-imitation-policy-v1','representation':'external_imitation_mlp','files':files,

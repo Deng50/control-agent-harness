@@ -71,3 +71,5 @@ Python 与 MATLAB 使用同一物理输出、相同的逐轨 RMS 聚合和基线
 .\.venv\Scripts\python.exe -B scripts/smoke-pgac-tracking-matlab.py
 node scripts/smoke-online-pgac.mjs --tracking --web-log <本机Host启动日志>
 ```
+
+第二份拒收模仿权重经在线微调后的交付网络另有同权重推理复测，包含 CPU 单拍分段耗时、MPC 求解分支以及逐拍闭环复算。[弹簧交付策略推理实验](spring-inference.md)

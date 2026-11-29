@@ -35,21 +35,20 @@ OUTPUT=PROJECT/'test-output/policy-export-tests'
 OUTPUT.mkdir(parents=True,exist_ok=True)
 
 
-def fixture():
+def fixture(controls=2):
     v=lambda name,unit,bound:{'name':name,'unit':unit,'lower':-bound,'upper':bound}
     physical={'schema_version':1,'name':'synthetic explicit policy physical context','sample_time':.1,'time_semantics':'discrete_state_transition',
-        'states':[v('x'+str(j),'m',2.) for j in range(4)],'controls':[v('u'+str(j),'N',1.5) for j in range(2)],
+        'states':[v('x'+str(j),'m',2.) for j in range(4)],'controls':[v('u'+str(j),'N',1.5) for j in range(controls)],
         'outputs':[v('y'+str(j),'m',2.) for j in range(2)],'disturbances':[v('wind','N',.3)]}
     observations=[{'name':'sensor'+str(j),'source':'state','index':j,'plant_name':'x'+str(j),'unit':'m',
         'availability':'measured' if j<3 else 'simulation_only','delay_steps':0} for j in range(4)]
     spec={'interface':physical,'control_period':.2,'observations':observations,'reference_available':True,'disturbance_available':True,'previous_action_available':True}
-    selected=['observation::sensor'+str(j) for j in range(4)]+['reference::y0','reference::y1','disturbance::wind','previous_action::u0','previous_action::u1']
+    selected=['observation::sensor'+str(j) for j in range(4)]+['reference::y0','reference::y1','disturbance::wind']+['previous_action::u'+str(j) for j in range(controls)]
     interface,mapping=expert_data_interface(spec,{'student_features':selected})
     context={'interface':physical,'inferred_from_feature_width':False,'physical_mapping':{'observations':observations,'action_mapping':[
-        {'action_index':0,'plant_control_index':0,'plant_control_name':'u0','unit':'N'},
-        {'action_index':1,'plant_control_index':1,'plant_control_name':'u1','unit':'N'}],
+        {'action_index':j,'plant_control_index':j,'plant_control_name':'u'+str(j),'unit':'N'} for j in range(controls)],
         'plant_dt':.1,'control_period':.2,'plant_substeps':2},'plant_dt':.1,'control_period':.2,'plant_substeps':2}
-    constraints={'bounds':[[-1.5,1.5],[-1.5,1.5]],'rate_bounds':[[-.25,.25],[-.25,.25]],'rate_semantics':'per_control_step'}
+    constraints={'bounds':[[-1.5,1.5] for _ in range(controls)],'rate_bounds':[[-.25,.25] for _ in range(controls)],'rate_semantics':'per_control_step'}
     return interface.to_dict(),context,constraints
 
 
@@ -85,7 +84,7 @@ class PolicyExportTests(unittest.TestCase):
                     module.bias.zero_()
         scaler={'method':'standard','fit_split':'train','fit_samples':13,
             'X':{'location':np.linspace(-.15,.2,data['input_dim']).tolist(),'scale':np.linspace(.8,1.4,data['input_dim']).tolist(),'constant_columns':[]},
-            'y':{'location':[.1,-.05],'scale':[1.5,.75],'constant_columns':[]}}
+            'y':{'location':[.1,-.05][:data['output_dim']],'scale':[1.5,.75][:data['output_dim']],'constant_columns':[]}}
         source=self.root/name/'source';export_supervised(source/'bundle',network,settings,data,scaler,{'purpose':'synthetic test_fixture; no training'})
         destination=self.root/name/'portable';manifest=export_external_policy(destination,source,data,constraints,context,
             provenance={'confirmation_source':'test_fixture','supervised_model':'synthetic-source','workspace':str(self.root),'source_root':str(source)})
@@ -113,6 +112,76 @@ class PolicyExportTests(unittest.TestCase):
                 with self.assertRaises(ContractError):policy.predict(features,previous,list(reversed(policy.layout['feature_labels'])))
                 self.assertFalse(any(p.requires_grad for p in policy.network.parameters()))
                 self.assertEqual(manifest['physical_act']['binding']['availability_scope'],'simulation_only')
+
+    def test_cpu_row_prediction_tracks_live_weights_buffers_and_torch_hooks(self):
+        root,*_ = self.export()
+        policy = load_external_policy(root)
+        features, previous = np.linspace(-.3,.4,policy.input_dim), np.zeros(policy.output_dim)
+
+        def compare(model):
+            with torch.no_grad():
+                expected = model(torch.from_numpy(features),torch.from_numpy(previous)).numpy()
+            np.testing.assert_array_equal(model.predict(features,previous),expected)
+
+        compare(policy)
+        with torch.no_grad():
+            policy.network[-1].bias.add_(.03)
+            policy.y_location.set_(policy.y_location.clone() + .05)
+        compare(policy)
+        cloned = copy.deepcopy(policy)
+        cloned.y_location.add_(.04)
+        compare(cloned)
+        state = {name:tensor.clone() for name,tensor in policy.state_dict().items()}
+        state['y_location'].add_(.02)
+        policy.load_state_dict(state,assign=True)
+        compare(policy)
+        for module in (policy,policy.network,policy.network[-1]):
+            with module.register_forward_hook(lambda _module,_inputs,output:output*.75):
+                compare(policy)
+
+    def test_cpu_single_action_row_rejects_invalid_values_and_empty_rate_intersections(self):
+        data, context, constraints = fixture(controls=1)
+        constraints['rate_bounds'] = [[.1,.25]]
+        root,*_ = self.export(data=data,context=context,constraints=constraints)
+        policy = load_external_policy(root)
+        features = np.zeros(policy.input_dim)
+        for prior in [np.array([np.nan]),np.array([1.6]),np.zeros(2),None]:
+            with self.assertRaises(ContractError):
+                policy.predict(features,prior)
+        with self.assertRaisesRegex(ContractError,'intersection is empty'):
+            policy.predict(features,np.array([1.5]))
+        with self.assertRaises(ContractError):
+            policy.predict(np.full(policy.input_dim,np.inf),np.zeros(1))
+
+    def test_numpy_deployment_snapshot_preserves_projection_and_owns_its_weights(self):
+        for name, activation, hidden in [('linear','tanh',[]),('tanh','tanh',[5,3]),
+                                         ('relu','relu',[7]),('silu','silu',[4,6])]:
+            with self.subTest(architecture=name):
+                root,*_ = self.export(name,activation,hidden=hidden)
+                policy = load_external_policy(root)
+                frozen = policy.freeze_numpy_controller()
+                labels = policy.layout['feature_labels']
+                features = np.linspace(-.63,.43,policy.input_dim)
+                for prior in (np.zeros(2),np.array([1.5,-1.5])):
+                    np.testing.assert_allclose(frozen.predict(features,prior,labels),policy.predict(features,prior,labels),
+                                               rtol=1e-13,atol=1e-14)
+                prior = np.zeros(2)
+                original = frozen.predict(features,prior)
+                with torch.no_grad():
+                    policy.network[-1].bias.add_(.3)
+                np.testing.assert_array_equal(frozen.predict(features,prior),original)
+                self.assertFalse(np.array_equal(policy.predict(features,prior),original))
+                for args in [(features,None),(features,np.array([0.,np.inf])),(features,prior[::-1],labels[::-1]),
+                             (features[None,:],prior),(features.astype(np.float32),prior),(features,np.ones(1))]:
+                    with self.assertRaises(ContractError):
+                        frozen.predict(*args)
+                with policy.network[0].register_forward_hook(lambda _layer,_input,y:y):
+                    with self.assertRaises(ContractError):
+                        policy.freeze_numpy_controller()
+                with torch.no_grad():
+                    policy.network[-1].bias.fill_(float('nan'))
+                with self.assertRaises(ContractError):
+                    policy.freeze_numpy_controller()
 
     def test_torch_input_and_previous_action_gradients_are_real_finite_differences_with_frozen_weights(self):
         root,_,_,_,scaler,*_=self.export();policy=load_external_policy(root)
