@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import shutil
 import uuid
@@ -223,7 +224,13 @@ def _export_external_policy_state(root,state,settings,data,scaler,action_constra
         'source_weight_sha256':hashlib.sha256(source_weight.read_bytes()).hexdigest() if source_weight else None,
         'closed_loop_validation':'not_run_by_export','training':'performed_by_supervised_training_owner_not_export'}
     if source_weight is None:descriptor.update(weight_source='explicit_actual_raw_state_dict',training='performed_by_declared_training_owner_not_export')
-    root=Path(root).resolve();root.mkdir(parents=True,exist_ok=True)
+    root = Path(root).resolve()
+    # Windows can disable long paths system-wide. The isolated export stage adds
+    # a UUID directory to the user's workspace; keep that detail local to file I/O.
+    if os.name == "nt" and not str(root).startswith("\\\\?\\"):
+        path = str(root)
+        root = Path("\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path)
+    root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):raise ContractError('Export external policy into a new empty bundle directory')
     temporary=root/f'.policy-export-{uuid.uuid4().hex}';temporary.mkdir()
     try:

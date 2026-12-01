@@ -90,6 +90,15 @@ class PolicyExportTests(unittest.TestCase):
             provenance={'confirmation_source':'test_fixture','supervised_model':'synthetic-source','workspace':str(self.root),'source_root':str(source)})
         return destination,manifest,network,settings,scaler,data,context,constraints,source
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy Windows path limit')
+    def test_export_with_staging_names_beyond_max_path(self):
+        _, _, _, _, _, data, context, constraints, source = self.export('short')
+        # The public bundle and its files fit in MAX_PATH. Its private staging files do not.
+        destination = self.root / ('p' * max(1, 220 - len(str(self.root)) - 1))
+        manifest = export_external_policy(destination, source, data, constraints, context)
+        self.assertIn('data_interface.json', manifest['files'])
+        self.assertTrue((destination / 'policy_manifest.json').is_file())
+
     def rehash(self,root,name,value):
         path=root/name
         if isinstance(value,(dict,list)):path.write_text(json.dumps(value,allow_nan=False),encoding='utf-8')
