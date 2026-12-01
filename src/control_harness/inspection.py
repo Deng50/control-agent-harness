@@ -12,10 +12,67 @@ from .contracts import ContractError, ModelInterface, validate_network_dimension
 MODEL_KINDS = {"nominal_model", "reference_model", "corrected_model", "identified_model", "learned_model"}
 
 
-def report_preview(path: Path) -> dict:
+_PGAC_REPORTS = {"restricted_differentiable_physical_rollout_policy_gradient", "differentiable_physical_rollout_policy_gradient"}
+
+
+def pgac_report_summary(report):
+    """Copy reported metrics for the UI without embedding trajectories, raw timings or every draw."""
+    def compact(record):
+        return {k:(compact(v) if isinstance(v,dict) else v) for k,v in record.items()
+                if not isinstance(v,list) and k not in {"by_family","source_provenance"}}
+
+    fields = ("algorithm","status","training_seed","selected_version","versions","comparison_roles","selected_weights_sha256",
+              "initial_weights_sha256","last_weights_sha256","initial_action_parity","initialized_from_actual_imitation",
+              "selected_initial_actor","selected_imitation_baseline","first_update_in_this_run","trained_epochs","optimizer_updates",
+              "best_epoch","selection","epoch_zero_original","baseline_predictor_validation","selected_predictor_validation",
+              "original_plant_closed_loop","engineering_objective","final_acceptance","checkpoint_metric","tracking_output",
+              "tracking_unit","controller_benchmark","stability_proof","requires_original_plant_gate","replay")
+    result = compact({key:report[key] for key in fields if key in report})
+    engineering = report.get("engineering_objective", {})
+    # In older explicit evaluations the trajectory ID was kept, but its display name
+    # was only retained in the frozen scenario list. IDs index that original list.
+    frozen_names = {(sc.get("split","test"), idx):sc.get("name") for idx,sc in
+                    enumerate(report.get("original_evaluation_config", {}).get("scenarios", []))}
+    for phase, gate in engineering.get("gates", {}).items():
+        regressions = gate.get("regressing_trajectory_ids", [])
+        listed = set(regressions[:8])
+        paired = engineering.get("candidate_vs_imitation", {}).get(phase, {}).get("per_scenario", [])
+        summary_gate = result["engineering_objective"]["gates"][phase]
+        summary_gate["regressing_trajectory_count"] = len(regressions)
+        summary_gate["regressing_trajectories"] = [
+            {"trajectory_id":row["trajectory_id"],"name":row.get("name") or frozen_names.get((phase,row["trajectory_id"])),
+             "family":row.get("family"),"tracking_rmse":row.get("tracking_rmse")}
+            for row in paired if row["trajectory_id"] in listed]
+    if isinstance(report.get("closed_loop"),dict):
+        result["closed_loop"] = {phase:{name:compact({k:run[k] for k in ("status","quadratic","rollout_file") if k in run})
+            for name,run in runs.items()} for phase,runs in report["closed_loop"].items()}
+    history = report.get("log",[])
+    if history:
+        result["log"] = [{k:row[k] for k in ("epoch","training_loss","predictor_validation_score","post_update_training_J",
+            "selected_by_validation","optimizer_updates","replay_domain_draws","replay_domain_rejected") if k in row}
+            for row in (history[i] for i in np.linspace(0,len(history)-1,min(32,len(history)),dtype=int))]
+    result["display_summary"] = {"full_report":"report.json","metrics_recomputed":False}
+    if "log" in report:
+        result["display_summary"].update(full_training_log="training_log.json",total_epochs=len(history))
+        if report.get("replay",{}).get("mode") == "online":
+            result["display_summary"]["domain_audit"] = report["replay"].get("domain_audit_file",
+                "training_log.json (replay_domain_batches and training_probe_domain when recorded)")
+    return result
+
+
+def report_preview(path: Path, *, summary_path=None) -> dict:
+    if summary_path is not None and path.stat().st_size > 650000 and summary_path.stat().st_size <= 650000:
+        summary = read_json(summary_path)
+        gates = summary.get("engineering_objective", {}).get("gates", {})
+        missing_failed_cases = any(gate.get("checks", {}).get("worst_case_tracking") is False
+                                   and "regressing_trajectories" not in gate for gate in gates.values())
+        if not missing_failed_cases or path.stat().st_size > 64 * 1024 * 1024:
+            return summary
     if path.stat().st_size > 64 * 1024 * 1024:
         return {"display_summary": {"omitted": "Report exceeds the 64 MiB preview budget; inspect the saved report locally."}}
     report = read_json(path)
+    if report.get("algorithm") in _PGAC_REPORTS and path.stat().st_size > 650000:
+        return pgac_report_summary(report)
     reductions = []
 
     def reduce(value, location="report"):
@@ -165,6 +222,12 @@ def _handoff_routes(workspace, artifact_id, root, metadata, closure, info):
             "interface": report["physical_interface"], "config_suggestions": {"domain": report["coverage"]["domain"]},
             "scope": "This receipt qualifies only the bound model and sampled validation/domain checks; a bounded surrogate retains proxy gradients and unproved joint coverage."},
             "source_versions": [{"id": artifact_id, "metadata_hash": canonical_hash(metadata)}]}
+    if metadata["kind"] == "external_pgac_seed":
+        return {"artifact_id": artifact_id, "kind": kind, "status": "needs_input", "handoff": {
+            "agent": "lightweight", "operation": "optimize_external_policy", "inputs": {"policy": artifact_id},
+            "missing_inputs": ["model", "validation"], "missing_config": ["确认训练工况及独立的原对象验收门限"],
+            "interface": metadata["interface"], "config_suggestions": {},
+            "scope": "此 Actor 仅供训练。保留其来源状态，先记录第 0 轮，再在独立原对象工况验收更新后的权重。"}}
     if metadata["kind"] == "external_pgac_candidate":
         report = read_json(root / "report.json")
         frozen = report.get("original_evaluation_config")

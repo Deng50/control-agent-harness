@@ -23,8 +23,8 @@ OPERATIONS = ["convert_plant_predictor", "verify_design_delivery", "inspect_work
               "inspect_material", "register_material", "inspect_table", "prepare_supervised_dataset",
               "propose_case_plan", "propose_case_plans", "read_case_plan", "register_plant", "recommend_sampling", "sample_model", "train_supervised", "train_predictive_model", "synthesize_mpc", "tune_controller",
               "register_expert", "collect_external_expert", "import_expert_data",
-              "train_external_imitation", "prepare_imitation_evaluation", "evaluate_external_imitation",
-              "prepare_pinn_problem", "train_pinn", "validate_differentiable_model", "optimize_external_policy", "evaluate_external_pgac"]
+              "recommend_imitation_network", "train_external_imitation", "prepare_imitation_evaluation", "evaluate_external_imitation",
+              "prepare_pinn_problem", "train_pinn", "validate_differentiable_model", "prepare_pgac_seed", "optimize_external_policy", "evaluate_external_pgac"]
 
 
 def run_operation(request: dict, context: OperationContext | None = None) -> dict:
@@ -62,6 +62,9 @@ def run_operation(request: dict, context: OperationContext | None = None) -> dic
     if operation == "prepare_imitation_evaluation":
         from .external_policy_evaluation import prepare_external_imitation_evaluation
         return prepare_external_imitation_evaluation(workspace, inputs["policy"], config)
+    if operation == "recommend_imitation_network":
+        from .external_expert_data import recommend_imitation_network
+        return recommend_imitation_network(workspace, inputs["dataset"], config)
     # Existing standalone numerical scripts remain compatible. All native Host
     # executions carry a request-bound receipt; new data-only semantics always
     # require a trusted confirmation context, including direct Python callers.
@@ -102,7 +105,8 @@ def run_operation(request: dict, context: OperationContext | None = None) -> dic
         root, metadata = workspace.resolve(inputs["artifact_id"], allow_stale=True, allow_rejected=True)
         return {"artifact_id": metadata["id"], "kind": metadata["kind"], "status": workspace.manifest["artifacts"][metadata["id"]]["status"],
                 "artifact_path": str(root), "metadata": metadata, "delivery": artifact_delivery(workspace, metadata["id"]),
-                "report": report_preview(root / "report.json") if "report.json" in metadata["files"] else None,
+                "report": report_preview(root / "report.json", summary_path=root / "pgac-summary.json"
+                    if "pgac-summary.json" in metadata["files"] else None) if "report.json" in metadata["files"] else None,
                 "files": [{"name": name, "path": str(root / name)} for name in metadata["files"]]}
     if operation == "demo":
         with workspace.lock("demo"):
@@ -190,6 +194,9 @@ def execute_stage(workspace: Workspace, operation: str, inputs: dict, config: di
         from .differentiable_validation import validate_differentiable_model
         artifact_id = validate_differentiable_model(workspace, inputs["evaluation_model"], inputs["model"], config, context,
                                                   reference_dataset_id=inputs["dataset"])
+    elif operation == "prepare_pgac_seed":
+        from .pgac_seed import prepare_pgac_seed
+        artifact_id = prepare_pgac_seed(workspace, inputs["dataset"], config)
     elif operation == "optimize_external_policy":
         from .restricted_pgac import train_restricted_pgac
         artifact_id = train_restricted_pgac(workspace, inputs["policy"], inputs["model"], config, context,

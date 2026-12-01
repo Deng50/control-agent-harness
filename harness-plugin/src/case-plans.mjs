@@ -15,6 +15,21 @@ const sameJsonValue = (left, right) => isDeepStrictEqual(jsonTransportValue(left
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const referenceOf = plan => ({ plan_id: plan.plan_id, version_hash: plan.version_hash });
 const cardPattern = /^card-[a-f0-9]{16}-[a-f0-9]{48}$/;
+// Count decisions from the same validated trajectories the user is signing.
+export function collectionBudget(scenarios) {
+  const budget = { trajectories: scenarios.length, control_steps: 0 };
+  const splits = {};
+  for (const { steps, split } of scenarios) {
+    budget.control_steps += steps;
+    if (split) {
+      const group = splits[split] ??= { trajectories: 0, control_steps: 0 };
+      group.trajectories += 1;
+      group.control_steps += steps;
+    }
+  }
+  if (Object.keys(splits).length) budget.split = splits;
+  return budget;
+}
 export class PendingPlanConfirmation extends Error { constructor(message) { super(message); this.name = 'PendingPlanConfirmation'; } }
 
 // Recognize a second pasted command only after the JSON object has closed.
@@ -245,6 +260,9 @@ export class CasePlanAuthority {
       if (!sameJsonValue(plan.payload,row.reviewPayload) || !sameJsonValue(plan.bindings,row.reviewBindings)) throw new Error('Plan proposal differs from the current review');
       plan_refs[row.scope] = reference;
       const displayed = {...row};
+      if (request.operation === 'collect_external_expert' && row.scope === 'sampling') {
+        displayed.collection_budget = collectionBudget(plan.payload.summary.scenarios);
+      }
       if (Object.hasOwn(plan,'effective_settings')) displayed.effective_settings = plan.effective_settings;
       reviewed.push(displayed);
       const old = previous?.requirements.find(item => item.scope === row.scope);

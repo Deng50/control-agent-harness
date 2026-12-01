@@ -255,6 +255,38 @@ class ExternalExpertTests(unittest.TestCase):
             config=configuration();config["student_features"]=selected
             with self.assertRaises(ContractError):self.collect(expert,plant,config)
 
+    def test_collection_card_rejects_invalid_trajectories_before_any_version_is_written(self):
+        from control_harness.case_plans import propose_plan_batch
+        from control_harness.case_requirements import confirmation_requirements
+
+        expert, plant, _, _ = self.register()
+        config = configuration()
+        request = {"operation": "collect_external_expert", "inputs": {"expert": expert, "plant": plant},
+                   "config": config}
+
+        def propose():
+            requirements = confirmation_requirements(self.ws, request, structured=True)
+            rows = [{"scope": row["scope"], "reviewPayload": row["review_payload"],
+                     "reviewBindings": row["review_bindings"]} for row in requirements]
+            return propose_plan_batch(self.ws.path, "spring-step", rows)
+
+        with patch("control_harness.external_expert.load_external_expert", side_effect=AssertionError):
+            first = config["scenarios"][0]
+            second = config["scenarios"][1]
+            config["scenarios"][1] = {**first, "name": "other-name", "steps": 12}
+            with self.assertRaisesRegex(ContractError, r"scenarios\[1\].*other-name.*scenarios\[0\]"):
+                propose()
+            config["scenarios"][1] = second
+            first["reference_sequence"] = [[0.0]] * first["steps"]
+            with self.assertRaisesRegex(ContractError, r"synthetic-0.*reference_sequence\[0\]"):
+                propose()
+            first["reference_sequence"] = [first["reference"]]
+            with self.assertRaisesRegex(ContractError, r"expected shape \(4, 1\), got \(1, 1\)"):
+                propose()
+            self.assertFalse((self.ws.path / ".case-plans/plans.json").exists())
+            first["reference_sequence"] = [first["reference"], [0.0], [0.0], [0.0]]
+            self.assertEqual([p["scope"] for p in propose()["plans"]], ["signals", "sampling"])
+
     def test_learned_plant_loads_directly_without_an_internal_controller_or_original_source(self):
         import torch
         from control_harness.contracts import ModelInterface

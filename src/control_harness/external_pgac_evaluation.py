@@ -25,7 +25,7 @@ from .external_expert import _collect_python,ExpertCollectionStopped,ExpertColle
 from .external_policy import load_external_policy
 from .policy_export import export_external_policy_state
 from .pgac_scenarios import ensure_new_physical_conditions, scenario_series
-from .pgac_tracking import BUDGET_FIELDS, RMS_FIELDS, paired_tracking_report, tracking_gate, tracking_index, tracking_summary
+from .pgac_tracking import BUDGET_FIELDS, RMS_FIELDS, paired_tracking_report, tracking_gate, tracking_index, tracking_less, tracking_summary
 
 NAMES=('expert','imitation','candidate')
 
@@ -59,7 +59,7 @@ class _CoveragePlant:
 
 def evaluation_config(value):
     gates = {'min_relative_improvement', 'max_worst_case_relative_regression'}
-    tracking_fields = {'tracking_output', *BUDGET_FIELDS}
+    tracking_fields = {'tracking_output', 'max_tracking_rmse_expert_ratio', *BUDGET_FIELDS}
     allowed = gates | tracking_fields | {'q','r','s','comparison_atol','primary_metric'}
     if not isinstance(value,dict) or set(value)-allowed or not {'q','r','s'}<=value.keys():
         raise ContractError('Original-Plant evaluation requires explicit normalized quadratic q/r/s and supported settings')
@@ -79,6 +79,8 @@ def evaluation_config(value):
         raise ContractError('q must be positive, r/s nonnegative, and frozen comparison_atol must be 1e-12')
     if any(result[key] < 0 for key in (gates | set(BUDGET_FIELDS)) & result.keys()) or result.get('min_relative_improvement', 0) > 1:
         raise ContractError('Relative acceptance thresholds must be nonnegative fractions, with minimum improvement at most 1')
+    if result.get('max_tracking_rmse_expert_ratio', 1) <= 0:
+        raise ContractError('The frozen tracking RMSE limit relative to the expert must be positive')
     return {**{key:float(number) for key,number in result.items()},
             **{key:value[key] for key in ('primary_metric','tracking_output') if key in value}}
 
@@ -89,7 +91,7 @@ def _selection(workspace,candidate_id):
     if any(not isinstance(descriptor.get(key),str) for key in names):raise ContractError('PGAC candidate must bind its actual baseline/model/validation/dataset/expert/Plant IDs')
     closure=ep._closure(workspace,candidate_id)
     if any(descriptor[key] not in closure for key in names):raise ContractError('A candidate source is not an immutable ancestor')
-    selection=ep._selection(workspace,descriptor['imitation_policy'])
+    selection=ep._selection(workspace,descriptor['imitation_policy'],pgac_seed=True)
     if not selection['applicable']:raise ContractError('PGAC original-source evaluation is not applicable: '+selection['reason'])
     if any(descriptor[key]!=selection[target] for key,target in [('external_expert_dataset','dataset_id'),('expert','expert_id'),('plant','plant_id')]):raise ContractError('PGAC source differs from the exact baseline dataset ancestry')
     from .differentiable_validation import read_differentiable_validation
@@ -102,6 +104,12 @@ def _selection(workspace,candidate_id):
     for name in ['network.json','scaler.json','data_interface.json','features.json','action_constraints.json','physical_context.json']:
         if read_json(root/'bundle'/name)!=read_json(selection['policy_root']/'bundle'/name):raise ContractError('PGAC candidate changed baseline deployment semantics: '+name)
     baseline_runtime=load_external_policy(selection['policy_root']);candidate_runtime=load_external_policy(root)
+    if not _baseline_release_eligible(selection):
+        from .restricted_pgac import _state_hash
+        if (descriptor.get('training_seed') != selection['training_seed'] or
+                report.get('initial_weights_sha256') != _state_hash(baseline_runtime.network.state_dict()) or
+                report.get('selected_weights_sha256') != _state_hash(candidate_runtime.network.state_dict())):
+            raise ContractError('Research candidate weights or provenance differ from the recorded PGAC update')
     if candidate_runtime.binding!=baseline_runtime.binding or candidate_runtime.deployment_mapping!=baseline_runtime.deployment_mapping or candidate_runtime.deployment_scope!=baseline_runtime.deployment_scope:
         raise ContractError('PGAC candidate changed the actual effective baseline deployment mapping or binding')
     domain=report.get('domain');coverage=qualification.get('coverage',{}).get('domain')
@@ -152,6 +160,41 @@ def _subplan(plan,part,spec=None):
     result['split']={name:[row['trajectory_id'] for row in result['trajectories'] if row['split']==name] for name in ['train','validation','test']}
     if spec is not None:result['expert_spec_hash']=canonical_hash(spec)
     result.pop('plan_hash',None);result['plan_hash']=canonical_hash(result);return result
+
+
+def epoch_zero_original_validation(workspace, selection, original, context):
+    """Run the immutable initial actor before updates, without expert solves or test rollouts."""
+    from .model_adapters import load_python_adapter
+    from .plants import _TorchAdapter
+
+    plan, reason = ep._evaluation_plan(selection, original)
+    columns, mapping_error = ep._features(selection)
+    if plan is None or columns is None:
+        raise ContractError(reason or mapping_error)
+    validation = _subplan(plan, 'validation')
+    record = {'epoch':0, 'policy_id':selection['policy_id'], 'plant_id':selection['plant_id'],
+              'bundle_weight_sha256':file_hash(selection['policy_root']/'bundle/model.pt'),
+              'partition':'validation', 'plan_hash':validation['plan_hash'], 'expert_solves':0}
+    if selection['expert']['backend'] == 'matlab_function':
+        return {**record, 'status':'deferred_to_native_batch', 'student_steps':0,
+                'reason':'The original MATLAB Plant runs only in a native Host batch. The final comparison includes the frozen initial Actor.'}
+    policy = load_external_policy(selection['policy_root'])
+    actor = ep._PolicyAdapter(policy, selection['expert'], columns)
+    plant = (load_python_adapter(selection['plant_root'], selection['plant_spec'],
+                                 expected_file_hashes=selection['plant_material']['files'])
+             if selection['plant_spec'] is not None else _TorchAdapter(workspace, selection['plant_id']))
+    try:
+        try:
+            result = _collect_python(plant, actor, validation, context)
+        except ExpertCollectionCancelled:
+            raise
+        except ExpertCollectionStopped as error:
+            result = {'status':error.report['status'], 'arrays':error.arrays, 'report':error.report}
+        result['action_constraints'] = read_json(selection['dataset_root']/'action_constraints.json')
+        score = quadratic_result(result, selection['physical'], validation, original['evaluation'])
+        return {**record, 'student_steps':len(result['arrays']['time']), 'status':result['status'], 'score':score}
+    finally:
+        plant.close()
 
 
 def quadratic_result(result,physical,plan,objective,domain=None):
@@ -231,19 +274,34 @@ def _passes_performance_gate(baseline, candidate, objective, *, validation):
     return True
 
 
-def validation_choice(scores,objective,*,candidate_eligible=True):
+def _expert_quality(score, expert, objective):
+    ratio = objective.get('max_tracking_rmse_expert_ratio')
+    if ratio is None:
+        return True
+    if not expert or not expert['feasible'] or not expert.get('tracking') or not score.get('tracking'):
+        return False
+    return not tracking_less(expert['tracking']['tracking_rmse'] * ratio, score['tracking']['tracking_rmse'])
+
+
+def validation_choice(scores,objective,*,candidate_eligible=True,baseline_release_eligible=True):
     baseline,candidate=scores['imitation'],scores['candidate'];objective=evaluation_config(objective)
-    gate = _release_comparison(baseline,candidate,objective,validation=True)
+    gate = _release_comparison(baseline,candidate,objective,validation=True,expert=scores.get('expert'))
     if candidate_eligible and candidate['feasible'] and gate['passed']:choice='candidate';reason='candidate_strictly_better_on_original_validation' if baseline['feasible'] else 'candidate_only_feasible_original_validation'
-    elif baseline['feasible']:choice='imitation';reason='feasible_imitation_retained_without_required_improvement'
+    elif baseline_release_eligible and baseline['feasible'] and _expert_quality(baseline,scores.get('expert'),objective):choice='imitation';reason='feasible_imitation_retained_without_required_improvement'
     else:choice=None;reason='no_approved_validation_fallback'
-    return {'choice':choice,'reason':reason,'candidate_eligible':bool(candidate_eligible),'scores':scores,'comparison_atol':objective['comparison_atol'],'selection_partition':'validation','test_used':False,
+    return {'choice':choice,'reason':reason,'candidate_eligible':bool(candidate_eligible),'baseline_release_eligible':bool(baseline_release_eligible),'scores':scores,'comparison_atol':objective['comparison_atol'],'selection_partition':'validation','test_used':False,
             **({'tracking_comparison':gate} if objective.get('primary_metric')=='tracking_rmse' else {})}
 
 
-def _release_comparison(baseline,candidate,objective,*,validation):
+def _release_comparison(baseline,candidate,objective,*,validation,expert=None):
     if objective.get('primary_metric')=='tracking_rmse':
-        return tracking_gate(baseline.get('tracking'),candidate.get('tracking'),objective,validation=validation)
+        gate = tracking_gate(baseline.get('tracking'),candidate.get('tracking'),objective,validation=validation)
+        if 'max_tracking_rmse_expert_ratio' in objective:
+            gate['expert_rmse'] = ((expert or {}).get('tracking') or {}).get('tracking_rmse')
+            gate['max_tracking_rmse_expert_ratio'] = objective['max_tracking_rmse_expert_ratio']
+            gate['checks']['expert_tracking_limit'] = _expert_quality(candidate,expert,objective)
+            gate['passed'] = all(gate['checks'].values())
+        return gate
     return {'passed':candidate['feasible'] and (not baseline['feasible'] or
             _passes_performance_gate(baseline,candidate,objective,validation=validation))}
 
@@ -251,9 +309,12 @@ def _release_comparison(baseline,candidate,objective,*,validation):
 def final_acceptance(selection,scores,objective):
     """Binary gate for the already frozen version; no alternate epoch search."""
     chosen=selection['choice'];baseline,candidate=scores['imitation'],scores['candidate'];objective=evaluation_config(objective)
-    baseline_approved=baseline['feasible'] and selection['scores']['imitation']['feasible']
+    validation_scores=selection['scores']
+    baseline_approved=(selection.get('baseline_release_eligible',True) and baseline['feasible'] and validation_scores['imitation']['feasible']
+                       and _expert_quality(baseline,scores.get('expert'),objective)
+                       and _expert_quality(validation_scores['imitation'],validation_scores.get('expert'),objective))
     if chosen=='candidate':
-        accepted=candidate['feasible'] and _release_comparison(baseline,candidate,objective,validation=False)['passed']
+        accepted=candidate['feasible'] and _release_comparison(baseline,candidate,objective,validation=False,expert=scores.get('expert'))['passed']
         if accepted:return {'selected_version':'candidate','candidate_accepted':True,'approved':True,'reason':'fixed_candidate_passed_original_test'}
         return {'selected_version':'imitation' if baseline_approved else None,'candidate_accepted':False,'approved':bool(baseline_approved),
             'reason':'fixed_candidate_rejected_existing_feasible_baseline_retained' if baseline_approved else 'fixed_candidate_rejected_no_approved_fallback'}
@@ -265,7 +326,22 @@ def _candidate_eligible(selection):
     report=selection['candidate_report']
     # The trainer must explicitly attest its verified domain contract; absence
     # cannot turn an unchecked rollout into a deployment candidate.
-    return report.get('rollout_domain_checks_passed') is True
+    if report.get('rollout_domain_checks_passed') is not True:
+        return False
+    if not _baseline_release_eligible(selection):
+        initial, selected = report.get('initial_weights_sha256'), report.get('selected_weights_sha256')
+        return (report.get('optimizer_updates', 0) > 0 and isinstance(initial, str)
+                and isinstance(selected, str) and selected != initial)
+    return True
+
+
+def _baseline_release_eligible(selection):
+    return selection['training_seed']['release_eligible'] is True
+
+
+def _validation_choice(selection, scores, objective):
+    return validation_choice(scores, objective, candidate_eligible=_candidate_eligible(selection),
+                             baseline_release_eligible=_baseline_release_eligible(selection))
 
 
 def _verify_native_tracking(native, expected):
@@ -313,17 +389,18 @@ def _publish(stage,selection,config,context,plan,objective,results,decision,sele
         policy=load_external_policy(source_root)
         export_external_policy_state(stage.root/'bundle',policy.network.state_dict(),read_json(source_root/'bundle/network.json'),selection['policy_meta']['interface'],
             read_json(source_root/'bundle/scaler.json'),read_json(source_root/'bundle/action_constraints.json'),read_json(source_root/'bundle/physical_context.json'),
-            provenance={'source_mapping':selection['data'].get('source_mapping',{}),'selected_version':selected,'candidate':selection['candidate_id'],'imitation_policy':selection['policy_id'],
+            provenance={'source_mapping':selection['data'].get('source_mapping',{}),'selected_version':selected,'candidate':selection['candidate_id'],'imitation_policy':selection['policy_id'],'training_seed':selection['training_seed'],
                 'selection_sha256':selection_sha,'algorithm':'differentiable_physical_rollout_policy_gradient','learned_critic':False,
                 'pgac_candidate_domain':selection['candidate_report']['domain'],'online_ood_fallback_implemented':False})
     descriptor={'schema_version':1,'representation':'external_optimized_policy','bundle':'bundle' if selected is not None else None,'selected_version':selected,
-        'candidate':selection['candidate_id'],'imitation_policy':selection['policy_id'],'external_expert_dataset':selection['dataset_id'],'expert':selection['expert_id'],'plant':selection['plant_id'],
+        'candidate':selection['candidate_id'],'imitation_policy':selection['policy_id'],'training_seed':selection['training_seed'],'external_expert_dataset':selection['dataset_id'],'expert':selection['expert_id'],'plant':selection['plant_id'],
         'rollout_model':selection['candidate_descriptor']['rollout_model'],'model_validation':selection['candidate_descriptor']['model_validation']}
     report={'schema_version':1,'status':'completed' if acceptance['approved'] else 'rejected','algorithm':'differentiable_physical_rollout_policy_gradient','learned_critic':False,
         **descriptor,'original_evaluation_config':selection['frozen_evaluation'],'plan':plan,'selection':decision,'selection_sha256':selection_sha,
         'final_acceptance':acceptance,'closed_loop':reports,'versions':{'expert':selection['expert_id'],'imitation':selection['policy_id'],'optimized_candidate':selection['candidate_id']},
+        'comparison_roles':{'expert':'original_expert','imitation':selection['training_seed']['initialization']+'_initial_actor','candidate':'selected_pgac_actor'},
         'controller_benchmark':benchmark or {'status':'not_requested','scope':'No new latency claim; prior S10 timing remains separate'},
-        'test_used_for_checkpoint_or_hyperparameter_selection':False,'final_test_rule':'Accept/reject only the validation-fixed version; existing feasible baseline may be retained after candidate rejection, never another epoch',
+        'test_used_for_checkpoint_or_hyperparameter_selection':False,'final_test_rule':'Accept the validation-selected candidate on the frozen original test. Fallback requires a previously release-eligible imitation policy passing validation and test.',
         'original_plant':'exact immutable baseline external-expert-dataset ancestor','action_rate_semantics':'per control decision; hold action over all original Plant subticks',
         'physical_degradation_reported':True,'improvement_required_for_stage_completion':False,'stability_proof':False,'confirmation_sources':context.case_confirmation_sources}
     report['deployment_scope']={'candidate_domain':selection['candidate_report']['domain'],'original_domain_checks':'logged control-tick x/next_x/u/d',
@@ -334,12 +411,23 @@ def _publish(stage,selection,config,context,plan,objective,results,decision,sele
         report['engineering_objective']={'primary_metric':'tracking_rmse','output':target.name,'unit':target.unit,
             'aggregation':'per-trajectory physical tracking RMSE, equal weight across conditions',
             'action_metrics':'per-trajectory RMS of control or increment divided by each full action range, then equal condition mean',
-            'gates':{part:_release_comparison(scores['imitation'],scores['candidate'],objective,validation=part=='validation')
+            'gates':{part:_release_comparison(scores['imitation'],scores['candidate'],objective,validation=part=='validation',expert=scores['expert'])
                      for part,scores in phase_scores.items()},
             'candidate_vs_imitation':{part:paired_tracking_report(scores['imitation']['tracking'],scores['candidate']['tracking'])
                                       for part,scores in phase_scores.items()}}
+    from .inspection import pgac_report_summary
+    atomic_json(stage.root/'pgac-summary.json',pgac_report_summary(report))
     atomic_json(stage.root/'policy.json',descriptor);atomic_json(stage.root/'report.json',report)
-    (stage.root/'README.md').write_text('Original-Plant PGAC comparison\n\nThe validation selection was fixed before final tests. Failed/degraded candidates do not replace an actually feasible original imitation baseline. Expert, imitation and candidate IDs, conditions, raw autonomous trajectories and the exact selected weight bundle are retained in report.json.\n\nCandidate training and original-source validation/test check qualified x/u/d before, and x after, each actual Plant dt step. These checks cover the recorded finite scenarios only; marginal boxes do not prove joint coverage or stability. The exported MLP itself has no future online OOD fallback. Deployment requires an external actual-state/action/disturbance domain guard using the declared report domain; never infer state/history from feature width or assume a missing signal is zero.\n',encoding='utf-8')
+    (stage.root/'README.md').write_text(
+        'Original-Plant PGAC comparison\n\n'
+        f"Initial Actor: {selection['training_seed']['initialization']}. "
+        f"Eligible as a fallback: {decision['baseline_release_eligible']}. "
+        f"Release decision: {acceptance['reason']}.\n\n"
+        'See report.json for engineering metrics and selection.json for the decision frozen before test. '
+        'Each controller used its own closed-loop trajectory and previous applied action. '
+        'The action and state domain checks cover the recorded finite scenarios. '
+        'Deployment requires an external guard for the domain declared in the report.\n',
+        encoding='utf-8')
     return stage.publish({'status':'verified' if acceptance['approved'] else 'rejected','original_plant_test_accepted':acceptance['approved'],
         'candidate_accepted':acceptance['candidate_accepted'],'baseline_retained':selected=='imitation','stability_proof':False},
         source={'algorithm':report['algorithm'],**descriptor,'selection_sha256':selection_sha},activate=bool(acceptance['approved']))
@@ -373,7 +461,7 @@ def _python_evaluation(workspace,selection,config,context,plan,objective,setting
                             finally:plant.close()
                         hashes=_save_results(stage,phase,results[phase])
                         if phase=='validation':
-                            decision=validation_choice(_scores(selection,results[phase],subplan,objective),objective,candidate_eligible=_candidate_eligible(selection))
+                            decision=_validation_choice(selection,_scores(selection,results[phase],subplan,objective),objective)
                             snapshot={'schema_version':1,'phase':'frozen_before_any_test_rollout','candidate':selection['candidate_id'],'imitation_policy':selection['policy_id'],
                                 'plan_hash':plan['plan_hash'],'evaluation':objective,'decision':decision,'validation_rollout_sha256':hashes,
                                 'candidate_weight_sha256':file_hash(selection['candidate_root']/'bundle/model.pt'),'baseline_weight_sha256':file_hash(selection['policy_root']/'bundle/model.pt')}
@@ -414,7 +502,8 @@ def _matlab_evaluation(workspace,selection,config,context,plan,objective,setting
     if exchange.parent!=(workspace.path/'.case-plans/matlab-exchanges').resolve() or exchange.name!=nonce:raise ContractError('PGAC exchange escaped the confirmed workspace')
     versions={name:ep._version(workspace,selection[key]) for name,key in [('policy_version','policy_meta'),('candidate_version','candidate_meta'),('dataset_version','dataset_meta'),
         ('expert_version','expert_meta'),('expert_material_version','expert_material'),('plant_version','plant_meta'),('plant_material_version','plant_material')]}
-    spec_hash=canonical_hash({'controllers':adapters,'plant':selection['plant_spec'],'evaluation':objective,'benchmark':settings,'candidate_eligible':_candidate_eligible(selection),'candidate_domain':selection['candidate_report']['domain'],**versions})
+    eligibility={'candidate_eligible':_candidate_eligible(selection),'baseline_release_eligible':_baseline_release_eligible(selection)}
+    spec_hash=canonical_hash({'controllers':adapters,'plant':selection['plant_spec'],'evaluation':objective,'benchmark':settings,**eligibility,'candidate_domain':selection['candidate_report']['domain'],**versions})
     expected={'schema_version':1,'nonce':nonce,'request_sha256':digest,'spec_hash':spec_hash,**versions}
     common={'request_sha256':digest,'nonce':nonce,'plant_version':versions['plant_version'],'plant_material_version':versions['plant_material_version']}
     child_versions={'expert':{'expert_version':versions['expert_version'],'expert_material_version':versions['expert_material_version']},
@@ -428,7 +517,7 @@ def _matlab_evaluation(workspace,selection,config,context,plan,objective,setting
                 for name in NAMES:
                     children[part][name]=prepare_matlab_expert_manifest(adapters[name],roots[name],selection['plant_spec'],selection['plant_root'],_subplan(plan,part,adapters[name]),
                         exchange_dir=exchange/part/name,**common,**child_versions[name],coverage_domain=selection['candidate_report']['domain'] if name=='candidate' else None)
-            document={**expected,'kind':'control-matlab-pgac-evaluation-v1','plan':plan,'evaluation':objective,'benchmark':settings,'candidate_eligible':_candidate_eligible(selection),'candidate_domain':selection['candidate_report']['domain'],
+            document={**expected,'kind':'control-matlab-pgac-evaluation-v1','plan':plan,'evaluation':objective,'benchmark':settings,**eligibility,'candidate_domain':selection['candidate_report']['domain'],
                 'children':children,'selection_path':str(exchange/'selection.json'),'result_path':str(exchange/'result.json'),'batch_kind':'external_pgac_evaluation'}
             path=exchange/'manifest.json';atomic_json(path,document)
             return {'status':'verified','matlab_phase':'prepared','manifest_path':str(path),'manifest_sha256':file_hash(path),'exchange_dir':str(exchange),
@@ -438,7 +527,7 @@ def _matlab_evaluation(workspace,selection,config,context,plan,objective,setting
         document=read_json(exchange/'manifest.json');result=read_json(path)
         if (document.get('kind')!='control-matlab-pgac-evaluation-v1' or result.get('kind')!='control-matlab-pgac-evaluation-result-v1' or
             any(document.get(k)!=v or result.get(k)!=v for k,v in expected.items()) or document.get('plan')!=plan or document.get('evaluation')!=objective or document.get('benchmark')!=settings or
-            document.get('candidate_eligible')!=_candidate_eligible(selection) or document.get('candidate_domain')!=selection['candidate_report']['domain'] or document.get('result_path')!=str(path) or result.get('plan_hash')!=plan['plan_hash']):
+            any(document.get(key) is not value for key,value in eligibility.items()) or document.get('candidate_domain')!=selection['candidate_report']['domain'] or document.get('result_path')!=str(path) or result.get('plan_hash')!=plan['plan_hash']):
             raise ContractError('PGAC native source versions, objective, conditions or request identity changed')
         results={};selection_path=exchange/'selection.json'
         if not selection_path.is_file() or selection_path.stat().st_size>4*1024*1024:raise ContractError('PGAC native validation selection snapshot is missing or oversized')
@@ -457,9 +546,9 @@ def _matlab_evaluation(workspace,selection,config,context,plan,objective,setting
                 if not isinstance(child_sha,str) or file_hash(child)!=child_sha:raise ContractError('PGAC original-source child result hash changed')
                 results[part][name]=load_matlab_expert_batch(adapters[name],selection['plant_spec'],_subplan(plan,part,adapters[name]),result_path=child,result_sha256=child_sha,**common,**child_versions[name],
                     coverage_domain=selection['candidate_report']['domain'] if name=='candidate' else None)
-        scores=_scores(selection,results['validation'],_subplan(plan,'validation'),objective);decision=validation_choice(scores,objective,candidate_eligible=_candidate_eligible(selection))
+        scores=_scores(selection,results['validation'],_subplan(plan,'validation'),objective);decision=_validation_choice(selection,scores,objective)
         native_decision=frozen.get('decision',{});native_choice=native_decision.get('choice');native_choice=None if native_choice==[] else native_choice
-        if native_choice!=decision['choice'] or native_decision.get('reason')!=decision['reason'] or native_decision.get('candidate_eligible')!=decision['candidate_eligible']:
+        if native_choice!=decision['choice'] or native_decision.get('reason')!=decision['reason'] or any(native_decision.get(key) is not value for key,value in eligibility.items()):
             raise ContractError('Native original validation choice disagrees with independent Python recomputation')
         for name in NAMES:
             native=native_decision.get('scores',{}).get(name,{})

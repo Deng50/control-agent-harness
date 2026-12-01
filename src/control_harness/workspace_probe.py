@@ -212,8 +212,10 @@ def replace_host_probe(directory, name):
 def existing_business_directories(directory, operation):
     """所有已存在的固定目录都检查跳转。只有该操作会写的目录才做实际写入探针。"""
     inspections = {"inspect_workspace", "inspect_artifact", "read_artifact_file", "read_report_arrays", "inspect_model_source",
-                   "inspect_table", "inspect_material", "read_case_plan", "recommend_sampling", "prepare_handoff",
-                   "prepare_imitation_evaluation", "plan_workflow"}
+                   "inspect_table", "inspect_material", "read_case_plan", "prepare_handoff", "plan_workflow"}
+    # The worker and this standalone (-I -S) preflight consume the same stage capability.
+    stages = json.loads(Path(__file__).with_name("stage_contracts.json").read_text(encoding="utf-8"))["stages"]
+    inspections.update(name for name, stage in stages.items() if stage.get("read_only"))
     proposals = {"propose_case_plan", "propose_case_plans"}
     writes = set()
     if operation not in inspections and operation not in proposals and operation != "prepare_bundle_archive":

@@ -79,27 +79,27 @@ async function requiresMatlabPgacEvaluation(request){
   const bytes=await readFile(descriptorPath);if(sha(bytes)!==metadata.files['policy.json'])throw new Error('PGAC candidate source descriptor changed');
   const descriptor=JSON.parse(bytes.toString('utf8')),baseline=descriptor.imitation_policy;
   if(typeof baseline!=='string'||!metadata.parents?.some(parent=>parent.id===baseline))throw new Error('PGAC candidate must bind its actual imitation baseline parent');
-  return requiresMatlabPolicyEvaluation({...request,inputs:{policy:baseline}});
+  return requiresMatlabPolicyEvaluation({...request,inputs:{policy:baseline}}, ['external_imitation_policy','external_pgac_seed']);
 }
 
-async function requiresMatlabPolicyEvaluation(request){
+async function requiresMatlabPolicyEvaluation(request,policyKinds=['external_imitation_policy']){
   const workspace=await realpath(request.workspace),manifest=await json(resolve(workspace,'manifest.json'));
-  async function select(id,kind,file){
+  async function select(id,kinds,file){
     const row=typeof id==='string'?manifest.artifacts?.[id]:undefined;
-    if(!row||row.status!=='verified'||row.kind!==kind)throw new Error(`Select a verified ${kind} artifact`);
+    if(!row||row.status!=='verified'||!kinds.includes(row.kind))throw new Error(`Select a verified ${kinds.join(' / ')} artifact`);
     const root=await realpath(resolve(workspace,row.path)),metaPath=await realpath(resolve(root,'artifact.json'));
     if(!inside(workspace,root)||!inside(root,metaPath))throw new Error('Policy evaluation source escapes its artifact');
     const bytes=await readFile(metaPath);if(row.metadata_file_sha256&&sha(bytes)!==row.metadata_file_sha256)throw new Error('Policy evaluation metadata changed');
     const metadata=JSON.parse(bytes.toString('utf8'));
-    if(metadata.id!==id||metadata.kind!==kind)throw new Error('Policy evaluation source identity is inconsistent');
+    if(metadata.id!==id||metadata.kind!==row.kind)throw new Error('Policy evaluation source identity is inconsistent');
     const path=await realpath(resolve(root,file));if(!inside(root,path)||!metadata.files?.[file])throw new Error('Policy evaluation source descriptor is not confined');
     const content=await readFile(path);if(sha(content)!==metadata.files[file])throw new Error('Policy evaluation source descriptor changed');
     return {metadata,descriptor:JSON.parse(content.toString('utf8'))};
   }
-  const policy=await select(request.inputs?.policy,'external_imitation_policy','policy.json');
+  const policy=await select(request.inputs?.policy,policyKinds,'policy.json');
   const datasetId=policy.descriptor.external_expert_dataset;
   if(!policy.metadata.parents?.some(row=>row.id===datasetId))throw new Error('Policy evaluation dataset is not a bound policy ancestor');
-  const dataset=await select(datasetId,'external_expert_dataset','dataset.json');
+  const dataset=await select(datasetId,['external_expert_dataset'],'dataset.json');
   const expert=dataset.metadata.source?.expert,plant=dataset.metadata.source?.plant;
   if(expert==null&&plant==null)return false;
   if(!dataset.metadata.parents?.some(row=>row.id===expert)||!dataset.metadata.parents?.some(row=>row.id===plant))throw new Error('Policy evaluation expert/Plant are not bound dataset ancestors');

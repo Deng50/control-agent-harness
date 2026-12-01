@@ -71,8 +71,8 @@
       "sha256": "a6d5d973754ec9072da887c7a5e7ba0b62f663998e672d6231d022e13a8188a4"
     },
     ".agents/skills/warmstart-pgac/SKILL.md": {
-      "bytes": 2130,
-      "sha256": "2101e86e8408901aaa4c18a2b3efe646a9673639bfd4416e496df92d292e6b20"
+      "bytes": 2579,
+      "sha256": "61eac2b8f368a357e490213526336a713ec46e4860a0f54c4a618b8648cf7313"
     },
     "README.md": {
       "bytes": 8956,
@@ -516,8 +516,8 @@
       "sha256": "9c68062f7c87ae461b1139beba97400f29648a527f4061b30933151e818aefe3"
     },
     "cases/spring/README.md": {
-      "bytes": 3062,
-      "sha256": "3fa9e971d3cb0fd91a55bace9672f9cb427865e4605937860bd39b1aa62bb079"
+      "bytes": 4305,
+      "sha256": "6cd8a3db20dbbad105d71c81d9b908cc9fc71a6f715bfda89003bbd318358a11"
     },
     "cases/spring/controller.json": {
       "bytes": 1003,
@@ -644,8 +644,8 @@
       "sha256": "ae1724bd7442849e3122fad29e508440f7f8c7067a9ed4ad7dfffcb57d9856da"
     },
     "knowledge/distillation-decisions.md": {
-      "bytes": 5091,
-      "sha256": "4cfa203b77880a876ae9e0a49eb9b042ba8daadaf6ebad85f7e5ca69cd05b59e"
+      "bytes": 5420,
+      "sha256": "0f1dad12b60a8db7e3b05a54946b09ac78968096516780b7388e2e8583714821"
     },
     "knowledge/estimation.md": {
       "bytes": 1819,
@@ -664,8 +664,8 @@
       "sha256": "dfe3241b2f406b2cdc36088ca0646bb36da861666ad15d81bdbfc1791e9c5b87"
     },
     "knowledge/pgac.md": {
-      "bytes": 3618,
-      "sha256": "3f5417bfaf412c63b19df1a09f5cce92894d2a4838d8720cbcea83bf7819aa93"
+      "bytes": 4415,
+      "sha256": "e6f1f95c242085fc3fd97813be287bce9cfe35ecf50368a9fca1cfb6f98427fa"
     },
     "knowledge/physics.md": {
       "bytes": 932,

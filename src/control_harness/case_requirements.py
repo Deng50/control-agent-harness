@@ -293,7 +293,7 @@ def _mlp_settings(config, interface) -> dict:
             "learning_rate", "batch_size", "patience", "seed", "weight_decay", "min_delta", "grad_clip", "max_test_nrmse")}
 
 
-def validate_review_settings(requirements: list[dict]) -> dict:
+def validate_review_settings(requirements: list[dict], workspace) -> dict:
     """在写入版本前复用实际执行器的静态检查。此处不执行上传的模型或求解控制器。"""
     from .contracts import DataInterface
     from .datasets import _fractions
@@ -302,6 +302,16 @@ def validate_review_settings(requirements: list[dict]) -> dict:
         payload = item.get("reviewPayload")
         if not isinstance(payload, dict):
             raise ContractError("Review payload must be a JSON object")
+        if payload.get("operation") == "collect_external_expert" and item["scope"] == "sampling":
+            from .external_expert import _expert_selection, _plant_selection, prepare_collection
+            bindings = item.get("reviewBindings", {})
+            ids = [bindings.get(key, {}).get("id") for key in ("expert", "plant")]
+            if not all(isinstance(value, str) for value in ids):
+                raise ContractError("Select bound external expert and plant artifacts before proposing collection")
+            store = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+            spec, *_ = _expert_selection(store, ids[0])
+            physical, plant, *_ = _plant_selection(store, ids[1])
+            prepare_collection(physical, spec, plant, payload.get("summary"))
         if payload.get("operation") == "synthesize_mpc" and item["scope"] == "signals":
             from .design_only import _source, _partial_spring, _controller
             config = payload["config"]

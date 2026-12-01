@@ -62,11 +62,10 @@ export async function prepareExecution(args, policy, {structured = false, probe 
     return preflight;
   }
   if (preflight.status !== 'ready') throw new Error(preflight.status+' '+preflight.issues.map(i=>i.field+': '+i.message).join('\n'));
-  if (structured) {
-    const errors = validateJsonSchemaValue(operations[args.operation].inputsSchema, inputs, 'inputs');
-    if (errors.length) throw new Error(errors.join('\n'));
-    validateSettings(args.operation, config);
-  }
+  // Direct (including read-only) calls use the same input contract as card-backed jobs.
+  const errors = validateJsonSchemaValue(operations[args.operation].inputsSchema, inputs, 'inputs');
+  if (errors.length) throw new Error(errors.join('\n'));
+  if (structured) validateSettings(args.operation, config);
   return request;
 }
 

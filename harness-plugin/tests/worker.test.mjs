@@ -61,10 +61,10 @@ test('worker queue has a separate deadline and times out before dispatch', async
 
 test('real worker returns an actual project manifest', async () => {
   const workspace = await mkdtemp(resolve(temp, 'inspect-'));
-  const outputs = [];
+  const outputs = [], progress = [];
   const hooks = numericalJob({ ctx, slots: new WorkerSlots(1), config,
     policy: { mode: 'danger-full-access' },
-    job: { updateProgress() {}, append: value => outputs.push(value) },
+    job: { updateProgress: value => progress.push(value), append: value => outputs.push(value) },
     request: { operation: 'inspect_workspace', workspace },
   });
   const outcome = await hooks.done;
@@ -72,6 +72,9 @@ test('real worker returns an actual project manifest', async () => {
   const manifest = JSON.parse(await readFile(resolve(workspace, 'manifest.json'), 'utf8'));
   assert.equal(JSON.parse(outcome.result).project_id, manifest.project_id);
   assert.ok(outputs.some(line => line.includes('"event": "started"')));
+  assert.match(progress[0], /等待数值计算名额/);
+  assert.match(progress[1], /已取得名额/);
+  assert.match(progress.at(-1), /数值进程已启动：inspect_workspace（PID \d+）/);
 });
 
 test('worker validation errors are failed native-job outcomes', async () => {

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import * as rolePlugin from '../src/role.mjs';
+import {validateJsonSchemaValue} from '@deepseek-ai/dsh-tools';
 import { agents, roleIds, rolePrompt } from '../src/roles.mjs';
 import { operationHelp, operations } from '../src/catalog.mjs';
 
@@ -52,4 +53,18 @@ test('every admitted role operation has discoverable required inputs and recover
   }
   assert.deepEqual(operationHelp({operation:'recover_interrupted_stage'}).inputsSchema.required,['stage_id']);
   assert.throws(()=>operationHelp({operation:'invented'}),/Unknown/);
+});
+
+test('lightweight role admits explicitly bound research seeds solely as an optimization input', () => {
+  const help=operationHelp({operation:'prepare_pgac_seed'});
+  assert.ok(help.agents.includes('lightweight'));
+  assert.deepEqual(help.artifactInputs.dataset.kinds,['external_expert_dataset']);
+  const saved={initialization:'imitation',source_policy:'external_imitation_policy-test'};
+  const random={initialization:'random',seed:17,hidden_dims:[16,8],activation:'tanh'};
+  for(const config of [saved,random]) assert.deepEqual(validateJsonSchemaValue(help.configSchema,config),[]);
+  for(const config of [{initialization:'imitation'}, {...saved,seed:17}, {...random,source_policy:'another'}, {...random,activation:'unknown'}])
+    assert.ok(validateJsonSchemaValue(help.configSchema,config).length,'An ambiguous or incomplete seed must be rejected');
+  assert.deepEqual(new Set(operationHelp({operation:'optimize_external_policy'}).artifactInputs.policy.kinds),
+    new Set(['external_imitation_policy','external_pgac_seed']));
+  assert.deepEqual(operationHelp({operation:'evaluate_external_imitation'}).artifactInputs.policy.kinds,['external_imitation_policy']);
 });

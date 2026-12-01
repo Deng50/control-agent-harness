@@ -1,6 +1,29 @@
 # 受限可微改写与策略微调
 
-本路线复用真实模仿网络，通过可微下一状态模型计算多步控制代价对策略参数的梯度。实现是带模仿保护的物理 rollout 策略梯度；报告不声明已经实现学习型 Critic、PPO 或 SAC。当前验收状态以 [验收记录](acceptance.md) 为准。
+本路线通过可微下一状态模型和显式的有限时域代价计算 Actor 梯度。感知环节使用已验证的对象预测器，评价环节直接计算滚动代价。更新的参数属于 Actor。当前验收状态见[验收记录](acceptance.md)。
+
+## 训练起点与交付
+
+已通过验收的模仿包可以直接作为 `optimize_external_policy` 的 `policy`。仅因模仿动作精度未达标而拒收的网络可通过 `prepare_pgac_seed` 建立独立的研究起点。输入 `dataset` 指向原专家数据集，配置使用 `{"initialization":"imitation","source_policy":"<原权重 ID>"}`。原始拒收报告保留。随机起点在同一操作选择 `{"initialization":"random","seed":42,"hidden_dims":[32,32],"activation":"tanh"}`，从数据集继承输入顺序、缩放、动作限幅和上一实际动作约束。
+
+将返回的 `external_pgac_seed` 作为 `policy`，同时提供可微模型和资格验证凭证。Python 原对象上的研究起点在第一次更新前生成 `epoch-zero-original.json`，记录开发验证工况、原始权重哈希、跟踪及控制量指标。在线训练需显式使用 `replay.mode=online`。比较报告的兼容键 `imitation` 对应起点 Actor；`training_seed.initialization` 和 `comparison_roles` 标明其是否来自随机初始化。
+
+在线片段包含的专家起点可能在换用当前 Actor 后越出模型适用域。训练会检查每个子步，同时核对当前 Actor 与冻结起点的预测窗口。越界片段记录来源、回合、时刻、物理通道和值，在限定抽样次数内补齐批量。合格片段不足时该次更新停止。完整验证仍执行每条冻结轨迹的全部约束检查。
+
+新训练的逐次抽样记录位于 `replay-domain.jsonl`，检查点中的 `replay_domain_cursor` 绑定已提交的记录前缀。旧版记录可在 `training_log.json` 查阅。网页从 `pgac-summary.json` 或旧报告的摘要读取起点、更新与交付判定。
+
+用户可以冻结 `evaluation.max_tracking_rmse_expert_ratio`。例如 1.05 表示候选在同一组工况的平均物理 RMSE 最多为 MPC 的 1.05 倍。这个门限在原对象开发验证及最终测试分别执行，适用于跟踪优先模式，与相对起点的改善、动作和增量预算及硬约束一起判断。原对象比较使用 `evaluate_external_pgac`。研究起点没有交付回退资格；若更新后的候选未过门，报告无合格版本。仅模仿任务继续使用其原有验收流程。
+
+本机归档的两份精度拒收弹簧权重可用 `scripts/bench_pgac_seed_release.py` 复验。需要保有原始 `test-output/four-turn-spring-20261129-a/workspace` 和 `test-output/pgac-tracking-v1/spring/materials`。在项目根目录选择新的实验目录，依次冻结协议、训练双起点、按验证集选定一版、打开独立盲测、复算报告和交付包。对同一批已查看的盲测工况复跑属于结果复核。
+
+```powershell
+$env:PYTHONPATH = 'src'
+$env:PYTHONUTF8 = '1'
+foreach ($phase in 'prepare','train','freeze','blind','summary') {
+    .\.venv\Scripts\python.exe -B scripts/bench_pgac_seed_release.py $phase --output test-output/seed-reproduction
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
 
 ## 模型资格
 

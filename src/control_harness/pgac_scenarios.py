@@ -41,9 +41,13 @@ def normalize_schedule(row, interface, expert):
             values = np.asarray(row[name])
         except (ValueError, TypeError) as error:
             raise ContractError(name + ' requires a rectangular numeric array') from error
-        if (values.dtype.kind not in 'fiu' or values.shape != (row['steps'], len(variables))
-                or not np.isfinite(values).all() or not np.array_equal(values[0], row[key])):
-            raise ContractError(name + ' must have one finite vector per decision and start at the declared initial value')
+        shape = (row['steps'], len(variables))
+        if values.shape != shape:
+            raise ContractError(f'{name} needs one vector per decision: expected shape {shape}, got {values.shape}')
+        if values.dtype.kind not in 'fiu' or not np.isfinite(values).all():
+            raise ContractError(name + ' must contain finite numeric vectors')
+        if not np.array_equal(values[0], row[key]):
+            raise ContractError(f'{name}[0] = {values[0].tolist()} must equal {key} = {row[key]}')
         if np.any(values < [v.lower for v in variables]) or np.any(values > [v.upper for v in variables]):
             raise ContractError(name + ' exceeds physical bounds')
         result[name] = values.astype(float).tolist()

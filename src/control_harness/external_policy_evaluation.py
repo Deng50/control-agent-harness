@@ -78,13 +78,24 @@ def _closure(workspace,artifact_id):
     return seen
 
 
-def _selection(workspace,policy_id):
-    root,metadata=workspace.resolve(policy_id,kind='external_imitation_policy');definition=read_json(root/'policy.json')
+def _selection(workspace,policy_id,*,pgac_seed=False):
+    root,metadata=workspace.resolve(policy_id)
+    if metadata['kind'] != 'external_imitation_policy' and not (pgac_seed and metadata['kind'] == 'external_pgac_seed'):
+        raise ContractError('Select a verified external imitation policy or an explicitly prepared PGAC training seed for optimization')
+    definition=read_json(root/'policy.json')
     dataset_id=definition.get('external_expert_dataset')
     if not isinstance(dataset_id,str) or dataset_id not in _closure(workspace,policy_id):raise ContractError('Policy must name its exact bound external expert dataset ancestor')
     dataset_root,dataset_meta=workspace.resolve(dataset_id,kind='external_expert_dataset')
+    if metadata['kind'] == 'external_pgac_seed':
+        seed = definition.get('training_seed', {})
+        if (seed != metadata['source'] or seed.get('release_eligible') is not False or seed.get('dataset_id') != dataset_id
+                or seed.get('initialization') not in {'imitation','random'} or seed.get('actor_weight_sha256') != metadata['files'].get('bundle/model.pt')):
+            raise ContractError('PGAC training seed provenance does not match its immutable Actor and dataset')
+    else:
+        seed = {'initialization':'imitation','release_eligible':True,'source_policy':policy_id,'source_status':'verified',
+                'dataset_id':dataset_id,'actor_weight_sha256':metadata['files'].get('bundle/model.pt')}
     source=dataset_meta.get('source',{});expert_id,plant_id=source.get('expert'),source.get('plant')
-    result={'policy_id':policy_id,'policy_root':root,'policy_meta':metadata,'dataset_id':dataset_id,'dataset_root':dataset_root,'dataset_meta':dataset_meta,
+    result={'policy_id':policy_id,'policy_root':root,'policy_meta':metadata,'training_seed':seed,'dataset_id':dataset_id,'dataset_root':dataset_root,'dataset_meta':dataset_meta,
         'data':read_json(dataset_root/'dataset.json'),'physical_context':read_json(dataset_root/'physical_context.json')}
     if expert_id is None and plant_id is None:return {**result,'applicable':False,'reason':'No bound executable external expert and original plant; recorded actions are not executable controllers.'}
     ancestors=_closure(workspace,dataset_id)
@@ -128,6 +139,8 @@ def _evaluation_plan(selection,config):
                 'reference':_vector(row.get('reference'),i.ny,'reference'),'disturbance':_vector(row.get('disturbance'),i.nd,'disturbance'),
                 'initial_action':_vector(row.get('initial_previous_action'),i.nu,'initial_previous_action'),'split':group}
             condition.update(normalize_schedule(row,i,expert))
+            if isinstance(row.get('name'), str):
+                condition['name'] = row['name']
             if _condition_hash(condition) in training:raise ContractError('Custom scenario overlaps a training physical prefix; labels or duration do not make it independent')
             trajectories.append(condition)
         origin='explicit_custom_independent_conditions'

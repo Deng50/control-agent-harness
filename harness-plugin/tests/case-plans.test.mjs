@@ -5,8 +5,24 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { installCasePlans, PendingPlanConfirmation } from '../src/case-plans.mjs';
+import { collectionBudget, installCasePlans, PendingPlanConfirmation } from '../src/case-plans.mjs';
 import { createHost } from './history-host.mjs';
+
+test('采集摘要按每轨实际决策数求和，未显式划分时只报告合计', () => {
+  const scenarios = [];
+  for (const [split, lengths] of Object.entries({
+    train: [...Array(10).fill(50), 60, 50], validation: [50, 50, 60], test: [50, 50, 60],
+  })) {
+    for (const steps of lengths) scenarios.push({split, steps});
+  }
+  assert.deepEqual(collectionBudget(scenarios), {
+    trajectories: 18, control_steps: 930, split: {
+      train: {trajectories: 12, control_steps: 610}, validation: {trajectories: 3, control_steps: 160},
+      test: {trajectories: 3, control_steps: 160},
+    },
+  });
+  assert.deepEqual(collectionBudget(scenarios.map(({steps}) => ({steps}))), {trajectories: 18, control_steps: 930});
+});
 
 const project = resolve(import.meta.dirname, '../..');
 const python = resolve(project, '.venv/Scripts/python.exe');

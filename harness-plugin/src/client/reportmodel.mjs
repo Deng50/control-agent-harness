@@ -84,6 +84,8 @@ export function normalizeReport({report,modelInterface,artifact}={}) {
   if (r.algorithm==='supervised_discrete_next_state_model') notices.push('离散 next_x 预测，输出已反归一化到状态单位；多步图为递归预测。录制模拟器留出结果不等于独立实物验证。');
   if (kind==='pinn_model' || 'is_pinn' in r) notices.push(r.is_pinn===false?'物理项关闭的消融模型：物理残差仅作诊断，没有作为训练损失优化。':'条件热 ODE PINN：仅支持声明范围内的时间、初值及恒定功率轨迹；不是任意状态转移 Plant。');
   if (r.offline) notices.push('离线动作误差使用记录的特征及真实前一动作（teacher forcing）；这不是自主闭环响应。');
+  if (kind==='external_pgac_seed') notices.push('研究起点仅供 PGAC 训练，禁止直接交付或用作回退。');
+  if (r.training_seed?.initialization==='random') notices.push('本次第 0 轮使用随机 Actor，三方对照中的初始策略为该随机版本。');
   if (kind==='external_pgac_candidate' || r.requires_original_plant_gate===true) notices.push('PGAC 数值候选尚未通过原始 Plant 验收，保持非激活；预测模型上的验证评分不替代原 Plant 闭环。');
   if (r.execution_surface) notices.push(`实际评价范围：${r.execution_surface}`);
   if (r.original_matlab_simulink_closed_loop==='not_run') notices.push('原 MATLAB / Simulink 闭环未运行。');
@@ -92,6 +94,13 @@ export function normalizeReport({report,modelInterface,artifact}={}) {
   if (r.controller_benchmark) notices.push('运行时间只显示记录的测量范围；控制器推理与 Plant 仿真时间分开，不把整批墙钟时间当推理延迟。');
   const summary=[];
   if(artifact?.status)summary.push({label:'产物状态（非精度证明）',value:artifact.status});
+  if (object(r.training_seed)) {
+    const start=r.training_seed;
+    summary.push({label:'第 0 轮 Actor 来源',value:start.initialization==='random'?'随机初始化':start.source_policy??'模仿权重'});
+    if (start.source_status) summary.push({label:'原模仿策略状态',value:start.source_status});
+    if (start.release_eligible===false) summary.push({label:'训练起点回退资格',value:'仅供训练'});
+    if (r.final_acceptance?.approved===false && !r.final_acceptance.selected_version) notices.push('本轮无可交付权重。');
+  }
   if(object(r.network))for(const key of ['trained_epochs','best_epoch','parameter_count','optimizer_updates'])if(key in r.network)summary.push({label:`内部监督网络 / ${key}`,value:r.network[key]});
   for (const [key,label] of Object.entries({acceptance:'报告验收',accuracy_claim:'精度声明',status:'报告状态',model_instantiated:'数值模型已实例化',required_parameters:'仍缺参数',closed_loop_validation:'闭环验证',controller_parameters_tuned:'参数已调优',trained_epochs:'已训练轮数',best_epoch:'验证集选定轮次',optimizer_updates:'优化器更新数',parameter_count:'网络参数数',conditional_parameterization:'条件参数化',selection:'选择规则',selection_reason:'选择原因',selected_imitation_baseline:'保留模仿基线',tuned_candidate_accepted:'接受调参候选',test_evaluations:'最终测试次数'})) {
     if (key in r && !object(r[key])) summary.push({label,value:r[key]});

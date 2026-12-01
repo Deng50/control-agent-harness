@@ -76,6 +76,7 @@ export function numericalJob({ ctx, job, slots, config, request, policy, onEvent
         }
         throw error;
       }
+      job.updateProgress(`已取得名额，正在启动数值进程：${request.operation}`);
       let argv = [config.pythonPath, '-m', 'control_harness', '--protocol', '--timeout', String(config.timeoutSeconds)];
       if (policy.mode !== 'danger-full-access') argv = (await ctx.sandbox.confine(argv, policy, abort.signal)).argv;
       abort.signal.throwIfAborted();
@@ -108,9 +109,15 @@ export function numericalJob({ ctx, job, slots, config, request, policy, onEvent
           try {
             const event = JSON.parse(line);
             onEvent(event);
+            if (event.event === 'started') job.updateProgress(`数值进程已启动：${request.operation}（PID ${event.pid}）`);
             if (event.event === 'result') result = event.result;
             if (event.event === 'error') workerError = `${event.error_type}: ${event.message}`;
-            if (event.event === 'progress') job.updateProgress(`${event.stage}: ${event.epoch ?? event.trial ?? event.scenario ?? ''}`);
+            if (event.event === 'progress') {
+              const detail = event.completed_trajectories !== undefined
+                ? `已完成 ${event.completed_trajectories} 条轨迹，${event.samples} 个样本`
+                : event.epoch ?? event.trial ?? event.scenario ?? '';
+              job.updateProgress(`${event.stage}: ${detail}`);
+            }
           } catch {
             workerError = 'Invalid JSON from numerical worker';
             process.terminate();
@@ -129,7 +136,7 @@ export function numericalJob({ ctx, job, slots, config, request, policy, onEvent
       if (stderr) job.append(stderr, { channel: 'stderr' });
       if (cancelled) return { status: 'killed', detail: 'Cancelled; check failed-stage checkpoint for resumable training' };
       const artifactStage = request.operation === 'register_material' || (Object.hasOwn(stages,request.operation)
-        && !['recommend_sampling','prepare_imitation_evaluation'].includes(request.operation));
+        && !stages[request.operation].read_only);
       const matlabPreparation = result?.matlab_phase === 'prepared' &&
         ['sample_model','collect_external_expert','evaluate_external_imitation','evaluate_external_pgac','check_matlab_design'].includes(request.operation);
       if (!workerError && !pending.trim() && [0,2].includes(outcome.exitCode) && !matlabPreparation && (artifactStage || result?.delivery)) {

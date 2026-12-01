@@ -74,3 +74,10 @@ test('MPC curve choices preserve actual partition/version and distinct stored co
   const empty=normalizeReport({report:{test:{runs:[{scenario:{name:'missing-real-values'},trajectory:[{step:0}]}]},verification_candidate:{runs:[]}},modelInterface:physical});
   assert.equal(empty.conditions.length,0);
 });
+
+test('research start and original-plant rejection remain visible as distinct decisions',()=>{
+  const model=normalizeReport({report:{training_seed:{initialization:'imitation',source_policy:'saved-A',source_status:'rejected',release_eligible:false},
+    final_acceptance:{approved:false,selected_version:null}},artifact:{kind:'external_optimized_policy'}});
+  assert.ok(model.summary.some(row=>row.label==='原模仿策略状态'&&row.value==='rejected'));
+  assert.ok(model.notices.includes('本轮无可交付权重。'));
+});

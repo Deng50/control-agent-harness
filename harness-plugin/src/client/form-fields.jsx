@@ -69,7 +69,7 @@ export function DataInterfaceFields({value,onChange,external=false}){
   </fieldset>;
 }
 
-export function ParameterFields({operation,config,set,onInvalid}){
+export function ParameterFields({operation,config,set,replaceConfig,onInvalid}){
   const object=(path,label,rows=3)=><JsonField key={path} label={label} value={path.split('.').reduce((x,k)=>x?.[k],config)} onChange={v=>set(path,v)} onInvalid={onInvalid} rows={rows}/>;
   const number=(path,label,min=0)=><NumericField key={path} label={label} value={path.split('.').reduce((x,k)=>x?.[k],config)} min={min} onChange={v=>set(path,v)}/>;
   const text=(path,label)=><label key={path}>{label}<input value={path.split('.').reduce((x,k)=>x?.[k],config)??''} onChange={e=>set(path,e.target.value||undefined)}/></label>;
@@ -111,7 +111,13 @@ export function ParameterFields({operation,config,set,onInvalid}){
       {operation!=='synthesize_mpc'&&<><div className="control-parameters">{number('budget','实际调参候选预算',1)}{number('seed','随机种子')}</div>{object('tuning_scenarios','仅调参工况')}{object('verification_scenarios','独立验证工况')}{object('test_scenarios','最终测试工况')}{object('evaluation','外部评分配方、固定尺度与硬门限')}</>}
       <small>内部 q/r/s 与外部评分分别声明。仅设计可在未实例化模板处结束；单点求解不等于原对象闭环或稳定性验证。</small></fieldset>}
     {['collect_external_expert','evaluate_external_imitation','evaluate_external_pgac','collect_expert'].includes(operation)&&<>{object('scenarios','明确的逐轨工况及分区',7)}{operation.startsWith('evaluate_')&&object('benchmark','可选控制器计时配置（与对象 / MCP 耗时分开）')}{operation==='evaluate_external_pgac'&&object('evaluation','必须与训练前冻结的原对象 q/r/s 完全一致')}</>}
+    {operation==='prepare_pgac_seed'&&<fieldset><legend>PGAC 训练起点</legend>
+      <Choice label="初始 Actor" value={config.initialization} values={[['imitation','指定已保存模仿权重'],['random','可复现的随机初始化']]}
+        onChange={initialization=>replaceConfig(initialization==='random'?{initialization,seed:42,hidden_dims:[32,16],activation:'tanh'}:{initialization:'imitation',source_policy:''})}/>
+      {config.initialization==='imitation'?text('source_policy','同数据集的模仿策略产物 ID'): <>{number('seed','初始权重随机种子')}{object('hidden_dims','隐藏层宽度')}<Choice label="激活函数" value={config.activation} values={['tanh','relu','silu']} onChange={v=>set('activation',v)}/></>}
+      <small>起点仅供训练。模仿精度未达标的原始记录保留，随机或研究起点均无回退交付资格。</small>
+    </fieldset>}
     {operation==='validate_differentiable_model'&&<><Choice label="模型资格路线" value={config.mode} values={['exact_rewrite','existing_torch','bounded_surrogate']} onChange={v=>set('mode',v)}/>{number('steps','自主递推步数',1)}{object('probes','明确 smooth / saturation / switch 探针')}{object('domain','明确 x/u/d 验证域')}{object('numeric','物理数值一致性容差')}{object('gradient','Jacobian / 差分步长与容差')}{config.mode==='bounded_surrogate'&&object('proxy_budget','代理近似误差预算')}</>}
-    {['optimize_external_policy','optimize_policy'].includes(operation)&&<fieldset><legend>实际物理梯度优化</legend><div className="control-parameters">{number('learning_rate','学习率')}{number('epochs','目标总轮次',1)}{number('seed','随机种子')}{operation==='optimize_external_policy'&&<>{number('batch_size','批量大小',1)}{number('horizon','滚动预测时域',1)}{number('q','内部 q')}{number('r','内部 r')}{number('s','内部 s')}{number('imitation_weight','模仿锚点权重')}{number('constraint_weight','边界惩罚权重')}</>}</div>{operation==='optimize_external_policy'&&<>{object('domain','已合格模型范围内的 x/u/d 域')}{object('original_evaluation','训练前冻结的完整原对象验证 / 测试及评分',8)}</>}<small>从实际模仿权重开始，仅训练策略网络。候选数值完成仍须原对象接受 / 可行基线回退；无 Critic / PPO / SAC。</small></fieldset>}
+    {['optimize_external_policy','optimize_policy'].includes(operation)&&<fieldset><legend>实际物理梯度优化</legend><div className="control-parameters">{number('learning_rate','学习率')}{number('epochs','目标总轮次',1)}{number('seed','随机种子')}{operation==='optimize_external_policy'&&<>{number('batch_size','批量大小',1)}{number('horizon','滚动预测时域',1)}{number('q','内部 q')}{number('r','内部 r')}{number('s','内部 s')}{number('imitation_weight','模仿锚点权重')}{number('constraint_weight','边界惩罚权重')}</>}</div>{operation==='optimize_external_policy'&&<>{object('domain','已合格模型范围内的 x/u/d 域')}{object('original_evaluation','训练前冻结的完整原对象验证 / 测试及评分',8)}</>}<small>先记录第 0 轮，再训练策略网络。候选须通过原对象验收。当前固定时域代价直接反传，无独立学习的 Critic / PPO / SAC。使用研究起点时，验收失败将报告无合格交付版本。</small></fieldset>}
   </FieldValidation.Provider>;
 }

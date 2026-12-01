@@ -5,10 +5,16 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from control_harness.workspace_probe import inspect_workspace
+from control_harness.workspace_probe import existing_business_directories, inspect_workspace
 
 
 class WorkspaceProbeTests(TestCase):
+    def test_read_only_network_advice_does_not_require_dataset_staging_write_access(self):
+        staging = self.directory / ".staging"
+        staging.mkdir()
+        self.assertNotIn(staging, existing_business_directories(self.directory, "recommend_imitation_network"))
+        self.assertIn(staging, existing_business_directories(self.directory, "train_external_imitation"))
+
     def setUp(self):
         root = Path(__file__).resolve().parents[1] / "test-output"
         root.mkdir(exist_ok=True)

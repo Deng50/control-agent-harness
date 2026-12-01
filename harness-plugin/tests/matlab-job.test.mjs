@@ -225,5 +225,14 @@ test('policy routing follows hash-bound original expert/Plant ancestors instead 
   await publish('plant','plant_model','plant.json',{adapter_spec:{backend:'python_callable'}});assert.equal(await requiresMatlabBatch(request),false);
   await publish('dataset','external_expert_dataset','dataset.json',{},[],{});assert.equal(await requiresMatlabBatch(request),false,'Recorded data has no executable expert to route');
   await publish('dataset','external_expert_dataset','dataset.json',{},[],{expert:'expert',plant:'plant'});await assert.rejects(requiresMatlabBatch(request),/ancestors/);
+  await publish('dataset','external_expert_dataset','dataset.json',{},['expert','plant'],{expert:'expert',plant:'plant'});
+  await publish('seed','external_pgac_seed','policy.json',{external_expert_dataset:'dataset'},['dataset']);
+  await publish('candidate','external_pgac_candidate','policy.json',{imitation_policy:'seed'},['seed']);
+  const seedEvaluation={...request,operation:'evaluate_external_pgac',inputs:{candidate:'candidate'}};
+  assert.equal(await requiresMatlabBatch(seedEvaluation),false,'A trained seed candidate reaches the original Python plant');
+  await assert.rejects(requiresMatlabBatch({...request,inputs:{policy:'seed'}}),/external_imitation_policy/);
+  await publish('plant','plant_model','plant.json',{adapter_spec:{backend:'simulink'}});
+  await publish('expert','external_expert','expert.json',{adapter_spec:{backend:'matlab_function'}});
+  assert.equal(await requiresMatlabBatch(seedEvaluation),true,'Original plant dispatch is identical for a seed candidate');
   await save(resolve(policy,'policy.json'),{external_expert_dataset:'other'});await assert.rejects(requiresMatlabBatch(request),/descriptor changed/);
 });

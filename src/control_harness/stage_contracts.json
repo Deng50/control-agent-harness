@@ -24,7 +24,7 @@
     "identify_linear_model": {"inputs":{"nominal_model":"nominal_model","dataset":"transition_dataset"}, "workflow_output":"identified_model"},
     "validate_estimator": {"inputs":{"controller":"controller","model":"@predictor","evaluation_model":"@predictor"}, "workflow_output":"estimator"},
     "register_plant": {"inputs":{"material":"material"}},
-    "recommend_sampling": {"inputs":{"model":"@sampler"}},
+    "recommend_sampling": {"inputs":{"model":"@sampler"},"read_only":true},
     "sample_model": {"inputs":{"model":"@sampler"}},
     "train_predictive_model": {"inputs":{"dataset":"sampled_dataset"}},
     "convert_plant_predictor": {"inputs":{"plant":"plant_model","dataset":"sampled_dataset"},"optional":{"equations":["nominal_model","reference_model"]}},
@@ -39,11 +39,13 @@
     "register_expert": {"inputs":{"material":"material"}},
     "collect_external_expert": {"inputs":{"expert":"external_expert","plant":["plant_model","nominal_model","reference_model","identified_model","corrected_model","learned_model"]}},
     "import_expert_data": {"inputs":{"material":"material"}},
+    "recommend_imitation_network": {"inputs":{"dataset":"external_expert_dataset"},"read_only":true},
     "train_external_imitation": {"inputs":{"dataset":"external_expert_dataset"}},
-    "prepare_imitation_evaluation": {"inputs":{"policy":"external_imitation_policy"}},
+    "prepare_imitation_evaluation": {"inputs":{"policy":"external_imitation_policy"},"read_only":true},
     "evaluate_external_imitation": {"inputs":{"policy":"external_imitation_policy"}},
     "validate_differentiable_model": {"inputs":{"evaluation_model":"@sampler","model":"@predictor","dataset":"sampled_dataset"}},
-    "optimize_external_policy": {"inputs":{"policy":"external_imitation_policy","model":"@predictor","validation":"differentiable_validation"}},
+    "prepare_pgac_seed": {"inputs":{"dataset":"external_expert_dataset"}},
+    "optimize_external_policy": {"inputs":{"policy":["external_imitation_policy","external_pgac_seed"],"model":"@predictor","validation":"differentiable_validation"}},
     "evaluate_external_pgac": {"inputs":{"candidate":"external_pgac_candidate"}}
   }
 }

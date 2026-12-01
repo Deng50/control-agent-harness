@@ -56,6 +56,13 @@ test('actual nested PINN and PGAC forms display their capability and pre-trainin
   const pinn=render('model','train_pinn');assert.match(pinn,/物理残差权重/);assert.match(pinn,/条件 ODE 轨迹/);assert.match(pinn,/ablation/);
   const pgac=render('lightweight','optimize_external_policy');assert.match(pgac,/训练前冻结的完整原对象/);assert.match(pgac,/Critic \/ PPO \/ SAC/);assert.match(pgac,/已合格模型范围内/);
 });
+test('research-seed form displays only the active initialization fields and warns about fallback',()=>{
+  const saved=render('lightweight','prepare_pgac_seed');
+  assert.match(saved,/同数据集的模仿策略产物 ID/);assert.doesNotMatch(saved,/初始权重随机种子/);
+  const random=render('lightweight','prepare_pgac_seed','normal',{initialization:'random',seed:17,hidden_dims:[16,8],activation:'tanh'});
+  assert.match(random,/初始权重随机种子/);assert.doesNotMatch(random,/同数据集的模仿策略产物 ID/);
+  assert.match(random,/无回退交付资格/);
+});
 test('data-only and external data forms expose causal column/target/units rather than inventing physical dimensions',()=>{
   const data=render('model','prepare_supervised_dataset');for(const text of ['列位置','输入特征','训练目标','单位','时间 / 轨迹分组列'])assert.match(data,new RegExp(text));
   const external=render('lightweight','import_expert_data');assert.match(external,/动作 \/ 增量边界/);assert.match(external,/不自动|先按完整轨迹/);assert.match(external,/数据-only 可为 null/);

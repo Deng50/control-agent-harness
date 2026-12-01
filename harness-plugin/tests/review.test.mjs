@@ -7,6 +7,15 @@ import {prepareExecution,reviewControlRequest} from '../src/review.mjs';
 const output=resolve(import.meta.dirname,'../../test-output/review-command-tests');
 await mkdir(output,{recursive:true});
 
+test('direct inspection rejects a misspelled artifact input before creating a job',async()=>{
+  const workspace=await mkdtemp(resolve(output,'inspect-'));
+  const policy={mode:'workspace-write',workspaceRoot:workspace};
+  const request={agent:'lightweight',operation:'inspect_artifact',workspace};
+  await assert.rejects(prepareExecution({...request,inputs:{artifact:'material-123'}},policy),/artifact_id/);
+  assert.deepEqual((await prepareExecution({...request,inputs:{artifact_id:'material-123'}},policy)).inputs,
+    {artifact_id:'material-123'});
+});
+
 test('lightweight file settings resolve to the current exact config at review and admission',async()=>{
   const workspace=await mkdtemp(resolve(output,'settings-'));
   const policy={mode:'workspace-write',workspaceRoot:workspace};

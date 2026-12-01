@@ -1,4 +1,4 @@
-"""Bounded physical-rollout policy gradients from actual external imitation.
+"""Bounded physical-rollout policy gradients from a frozen initial Actor.
 
 The numerical kernel adapts policy.py's physical rollout/anchor/Adam algorithm
 (original source SHA256 1225ba0b3a387bd5cb01f3bf68a9578b4235d9072f8387dc72ca3843e5f5edc9).
@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from .artifacts import atomic_json, file_hash, read_json
-from .checkpoints import current_checkpoint, load_checkpoint, restore_training, save_checkpoint, seed_training, training_contract
+from .checkpoints import authorized_checkpoint_path, current_checkpoint, load_checkpoint, restore_training, save_checkpoint, seed_training, training_contract
 from .contracts import ContractError, DataInterface, ModelInterface, canonical_hash
 from .runtime import OperationContext
 from .pgac_replay import SegmentReplay, normalize_replay
@@ -121,7 +121,11 @@ def check_domain(state, action, disturbance, domain, phase):
         if name == 'u' and value is None: continue  # Action is not known before causal features are assembled.
         if not torch.isfinite(value).all(): raise FloatingPointError('Nonfinite PGAC ' + phase + ' ' + name)
         bounds = value.new_tensor(domain[name]).reshape(-1, 2)
-        if torch.any(value < bounds[:, 0]) or torch.any(value > bounds[:, 1]): raise RolloutDomainError('PGAC ' + phase + ' leaves qualified ' + name + ' domain; baseline is not replaced')
+        outside = (value < bounds[:, 0]) | (value > bounds[:, 1])
+        if torch.any(outside):
+            row, channel = outside.nonzero()[0].tolist()
+            observed = float(value[row,channel].detach())
+            raise RolloutDomainError(f'PGAC {phase} leaves qualified {name} domain: {name}[{channel}]={observed:.10g}, bounds={domain[name][channel]}')
 
 
 def _window_costs(policy, model, state, reference, disturbance, previous, settings, substeps, context,
@@ -143,10 +147,10 @@ def _window_costs(policy, model, state, reference, disturbance, previous, settin
         action = tensor_policy_action(policy, model, state, reference, disturbance, last_action, noise)
         if k==0: first_action=action
         check_domain(state, action, disturbance, settings['domain'], 'rollout input')
-        for _ in range(substeps):
+        for subtick in range(substeps):
             context.check(); state = model(state, action, disturbance)
             if not isinstance(state,torch.Tensor) or state.shape != original_state.shape or state.dtype != torch.float64 or state.device.type != 'cpu': raise FloatingPointError('PGAC dynamics returned an invalid next-state batch')
-            check_domain(state, action, disturbance, settings['domain'], 'predicted subtick')
+            check_domain(state, action, disturbance, settings['domain'], f'predicted subtick {subtick+1} at window step {k+1}')
             output = model.output(state)
             if output.shape != reference.shape or not torch.isfinite(output).all(): raise FloatingPointError('PGAC dynamics returned an invalid output batch')
             sums['constraint'] = sums['constraint'] + settings['constraint_weight'] / substeps * (((torch.relu(xlo-state)+torch.relu(state-xhi))/(xhi-xlo)).square().mean()
@@ -190,9 +194,12 @@ def physical_rollout_loss(policy, model, state, reference, disturbance, previous
     terms, first_action = _window_costs(policy, *window)
     if tracked is not None:
         if baseline_policy is None:
-            raise ContractError('Tracking-primary training requires the actual frozen imitation policy for matched effort budgets')
+            raise ContractError('Tracking-primary training requires the frozen initial Actor for matched effort budgets')
         with torch.no_grad():
-            baseline, _ = _window_costs(baseline_policy, *window)
+            try:
+                baseline, _ = _window_costs(baseline_policy, *window)
+            except RolloutDomainError as error:
+                raise RolloutDomainError('Frozen Actor: ' + str(error)) from error
         terms['tracking'] = settings['q'] * terms['tracking'].mean()
         for name, weight, budget in [('action', 'r', 'max_action_rms_relative_increase'),
                                      ('increment', 's', 'max_increment_rms_relative_increase')]:
@@ -265,6 +272,64 @@ def _segment_loss(policy, model, sampler, samples, settings, substeps, context, 
             loss = loss + weight * value
             parts.update({key: weight * v for key, v in components.items()})
     return loss, dict(parts)
+
+
+def _qualified_online_loss(policy, model, sampler, samples, settings, substeps, context, baseline, *, refill=None):
+    """Bound counterfactual model use at every subtick. Split a failing batch to isolate starts."""
+    accepted, rejected = [], []
+    terms = Counter()
+    weighted = next(policy.network.parameters()).new_zeros(())
+    expected = sum(map(len, samples.values()))
+    tracking = settings['original_evaluation']['evaluation'].get('primary_metric') == 'tracking_rmse'
+
+    def evaluate(horizon, items):
+        nonlocal weighted
+        chunk = {horizon:items}
+        try:
+            if not tracking:  # The tracking loss already checks the paired frozen Actor.
+                with torch.no_grad():
+                    try:
+                        _segment_loss(baseline, model, sampler, chunk, settings, substeps, context)
+                    except RolloutDomainError as error:
+                        raise RolloutDomainError('Frozen Actor: ' + str(error)) from error
+            loss, parts = _segment_loss(policy, model, sampler, chunk, settings, substeps, context, baseline_policy=baseline)
+        except RolloutDomainError as error:
+            if len(items) == 1:
+                ep, t = items[0]
+                rejected.append([ep['source'], ep['id'], t, horizon, str(error)])
+                return
+        else:
+            weighted = weighted + loss * len(items)
+            terms.update({key:value * len(items) for key,value in parts.items()})
+            accepted.extend([ep['source'], ep['id'], t, horizon] for ep,t in items)
+            return
+        mid = len(items) // 2
+        evaluate(horizon, items[:mid])
+        evaluate(horizon, items[mid:])
+
+    # At most four draws per requested start. Reject a poorly supported update rather than
+    # changing its batch size, horizon or qualified domain to make it succeed.
+    attempts = 0
+    while True:
+        for horizon, items in samples.items():
+            for start in range(0,len(items),settings['batch_size']):
+                evaluate(horizon, items[start:start+settings['batch_size']])
+        count = len(accepted)
+        attempts += sum(map(len,samples.values()))
+        if count == expected or refill is None:
+            break
+        remaining = min(expected-count, 4*expected-attempts)
+        if remaining <= 0:
+            context.progress('pgac_replay_domain_exhausted',draws=attempts,accepted=count,required=expected,last_rejection=rejected[-1])
+            error = RolloutDomainError(f'Online replay retained {count}/{expected} starts after {attempts} draws: {rejected[-1]}')
+            error.audit = {'draws':attempts,'accepted':accepted,'rejected':rejected,'required':expected}
+            raise error
+        samples = refill(remaining)
+    audit = {'draws':attempts, 'accepted':accepted, 'rejected':rejected}
+    if not count:
+        # A fixed diagnostic compares exactly the declared starts, without drawing replacements.
+        return None, {}, audit
+    return weighted / count, {key:value / count for key,value in terms.items()}, audit
 
 
 def _state_hash(state):
@@ -351,7 +416,9 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
 
     context = context or OperationContext()
     with workspace.lock('external_physical_policy_optimization'):
-        selected = _selection(workspace,policy_id)
+        selected = _selection(workspace,policy_id,pgac_seed=True)
+        seed_info = selected['training_seed']
+        from_imitation = seed_info['initialization'] == 'imitation'
         if not selected['applicable']: raise ContractError('PGAC requires the exact executable original expert and Plant ancestry: '+selected['reason'])
         qualification = read_differentiable_validation(workspace,validation_id,candidate_id=model_id,original_id=selected['plant_id'])
         model = load_model(workspace,model_id); selected['physical'].compatible(model.interface)
@@ -386,7 +453,7 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
             raise ContractError('PGAC rollout exceeds its five-million logical activation budget; reduce batch_size or horizon')
         for parameter in model.parameters(): parameter.requires_grad_(False)
         model.eval(); initial_state = copy.deepcopy(policy.network.state_dict())
-        if any(not torch.equal(initial_state[key],baseline.network.state_dict()[key]) for key in initial_state): raise ContractError('PGAC must initialize from actual imitation weights')
+        if any(not torch.equal(initial_state[key],baseline.network.state_dict()[key]) for key in initial_state): raise ContractError('PGAC initial weights differ from the frozen Actor')
         policy.network.requires_grad_(True); policy.eval(); seed_training(resolved['seed']); rng = np.random.default_rng(resolved['seed'])
         optimizer = torch.optim.Adam(policy.network.parameters(),lr=resolved['learning_rate'])
         parents = list(dict.fromkeys([policy_id,model_id,validation_id,dataset_id,selected['expert_id'],selected['plant_id']]))
@@ -397,21 +464,33 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
         start = updates = 0; log = []; best_state = copy.deepcopy(initial_state); best_score = None
         replay = (SegmentReplay(resolved['replay'],selected,raw,plan,original,resolved['domain'])
                   if 'replay' in resolved else None)
+        epoch_zero_original = None
         if config.get('resume_checkpoint'):
             checkpoint = load_checkpoint(workspace,config['resume_checkpoint'],contract,resolved['epochs'],expected_sha256=config.get('resume_checkpoint_sha256'))
             restore_training(checkpoint,policy.network,optimizer,numpy_generator=rng)
+            epoch_zero_original = checkpoint.get('epoch_zero_original')
             if replay is not None:
                 replay.restore(checkpoint.get('replay_state'), checkpoint['epoch'], _state_hash(checkpoint['model_state']))
             start,updates,log,best_state,best_score = (checkpoint[key] for key in ('epoch','updates','log','best_state','best_metric'))
         tensors = {name:torch.from_numpy(raw[name]) for name in ('x','reference','d','u','previous_u')}
         with workspace.stage('external_pgac_candidate',DataInterface.parse(interface.to_dict()),parents,config,compatible_parents=False) as stage:
+            journal = None
+            if replay is not None and replay.settings['mode'] == 'online':
+                from .pgac_audit import ReplayDomainAudit
+                resume_root = authorized_checkpoint_path(workspace,config['resume_checkpoint']).parent if config.get('resume_checkpoint') else None
+                journal = ReplayDomainAudit(stage.root,log,resume_root)
             def checkpoint_epoch(epoch):
                 return save_checkpoint(stage.root, contract, target_epochs=resolved["epochs"], model=policy.network,optimizer=optimizer,epoch=epoch,updates=updates,
                     best_state=best_state,best_metric=best_score,wait=0,log=log,numpy_generator=rng,
-                    replay_state=replay.state if replay is not None else None)
+                    replay_state=replay.state if replay is not None else None,epoch_zero_original=epoch_zero_original)
             for name,value in [('resolved_config',resolved),('network_config',policy.config),('scaler',policy.scaler),('data_interface',policy.data_interface),
                 ('action_constraints',policy.action_constraints),('physical_context',policy.physical_context)]: atomic_json(stage.root/(name+'.json'),value)
-            torch.save(initial_state,stage.root/'initial_imitation_state.pt')
+            torch.save(initial_state,stage.root/('initial_imitation_state.pt' if from_imitation else 'initial_actor_state.pt'))
+            if selected['policy_meta']['kind'] == 'external_pgac_seed':
+                if epoch_zero_original is None:
+                    from .external_pgac_evaluation import epoch_zero_original_validation
+                    epoch_zero_original = epoch_zero_original_validation(workspace,selected,original,context)
+                atomic_json(stage.root/'epoch-zero-original.json',epoch_zero_original)
             saved = checkpoint_epoch(start)
             context.progress('pgac_initial_checkpoint',epoch=start, optimizer_updates=updates, **saved)
             baseline_validation = _predictor_validation(baseline,model,original,resolved,substeps,context)
@@ -427,7 +506,7 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
             with torch.no_grad():
                 baseline_actions=baseline(probe,previous_action=probe_u)
                 if start==0 and not torch.equal(policy(probe,previous_action=probe_u),baseline_actions):
-                    raise ContractError('Zero-step policy deployment actions differ from actual imitation')
+                    raise ContractError('Zero-step policy deployment actions differ from the frozen initial Actor')
             if replay is not None:
                 training_eval = {'scenarios':[dict(row,split='train') for row in replay.train_scenarios],
                                  'evaluation':original['evaluation']}
@@ -441,17 +520,35 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
                     order=range(resolved['replay']['updates_per_epoch'])
                     drawn=Counter()
                     sampled_terms=Counter()
+                    domain_draws = domain_rejections = 0
                 else:
                     order=rng.permutation(groups).tolist()
                 for group in order:
                     context.check()
                     before = copy.deepcopy(policy.network.state_dict()); before_optimizer = copy.deepcopy(optimizer.state_dict())
                     if replay is not None:
-                        samples,counts=sampler.draw(rng,resolved['batch_size'],resolved['horizon']); drawn.update(counts)
-                        loss,batch_terms=_segment_loss(policy,model,sampler,samples,resolved,substeps,context,baseline_policy=baseline)
+                        def draw(count):
+                            samples,counts=sampler.draw(rng,count,resolved['horizon'])
+                            drawn.update(counts)
+                            return samples
+                        samples = draw(resolved['batch_size'])
+                        if replay.settings['mode'] == 'online':
+                            try:
+                                loss,batch_terms,audit = _qualified_online_loss(policy,model,sampler,samples,resolved,substeps,context,baseline,refill=draw)
+                            except RolloutDomainError as error:
+                                atomic_json(stage.root/'replay-domain-exhausted.json',
+                                            {'epoch':epoch+1,'next_update':updates+1,**error.audit})
+                                raise
+                            journal.append(epoch+1,group,audit)
+                            domain_draws += audit['draws']
+                            domain_rejections += len(audit['rejected'])
+                            starts = [{'source':s,'episode':e,'t':t,'horizon':h} for s,e,t,h in audit['accepted']]
+                        else:
+                            loss,batch_terms=_segment_loss(policy,model,sampler,samples,resolved,substeps,context,baseline_policy=baseline)
+                            starts = [{'source':ep['source'],'episode':ep['id'],'t':t,'horizon':h}
+                                      for h,items in samples.items() for ep,t in items]
                         sampled_terms.update(batch_terms)
-                        source={'replay_starts':[{ 'source':ep['source'],'episode':ep['id'],'t':t,'horizon':h}
-                                                 for h,items in samples.items() for ep,t in items]}
+                        source={'replay_starts':starts}
                     else:
                         indexes=np.flatnonzero((identifiers==group)&(arrays['split_id']==0))
                         batch=rng.choice(indexes,size=min(len(indexes),resolved['batch_size']),replace=False)
@@ -489,7 +586,14 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
                         fixed={min(resolved['horizon'],len(ep['x'])):[] for ep in replay.expert}
                         for ep in replay.expert:
                             fixed[min(resolved['horizon'],len(ep['x']))].append((ep,0))
-                        measured,components=_segment_loss(policy,model,sampler,fixed,resolved,substeps,context,baseline_policy=baseline)
+                        if replay.settings['mode'] == 'online':
+                            measured,components,probe_audit=_qualified_online_loss(policy,model,sampler,fixed,resolved,substeps,context,baseline)
+                            journal.append(epoch+1,'fixed_probe',probe_audit)
+                            event.update(replay_domain_cursor=journal.commit(),replay_domain_draws=domain_draws,
+                                         replay_domain_rejected=domain_rejections,training_probe_domain_draws=probe_audit['draws'],
+                                         training_probe_domain_rejected=len(probe_audit['rejected']))
+                        else:
+                            measured,components=_segment_loss(policy,model,sampler,fixed,resolved,substeps,context,baseline_policy=baseline)
                         training_score=_predictor_validation(policy,model,training_eval,resolved,substeps,context,split='train')
                         event.update(post_update_training_J=training_score['score'],post_update_training_runs=training_score['runs'],
                             post_update_training_probe_terms=components,
@@ -499,9 +603,9 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
                             student_control_steps=replay.state['total_steps'],student_episode_count=replay.state['next_id'])
                         if track_primary:
                             event['post_update_training_tracking'] = training_score['tracking']
-                            event['post_update_training_probe_loss'] = float(measured)
+                            event['post_update_training_probe_loss'] = None if measured is None else float(measured)
                         else:
-                            event['post_update_training_probe_J'] = float(measured)
+                            event['post_update_training_probe_J'] = None if measured is None else float(measured)
                 log.append(event)
                 saved = checkpoint_epoch(epoch+1)
                 context.progress('restricted_pgac_training',**event,**saved)
@@ -509,7 +613,7 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
             torch.save(policy.network.state_dict(),stage.root/'last_policy_state.pt')
             policy.network.load_state_dict(best_state,strict=True); policy.eval()
             selected_validation = _predictor_validation(policy,model,original,resolved,substeps,context)
-            refs = {'imitation_policy':policy_id,'rollout_model':model_id,'model_validation':validation_id,'external_expert_dataset':dataset_id,
+            refs = {'imitation_policy':policy_id,'training_seed':seed_info,'rollout_model':model_id,'model_validation':validation_id,'external_expert_dataset':dataset_id,
                 'expert':selected['expert_id'],'plant':selected['plant_id']}
             torch.save(best_state,stage.root/'model.pt')
             manifest = export_external_policy_state(stage.root/'bundle',best_state,policy.config,policy.data_interface,policy.scaler,policy.action_constraints,policy.physical_context,
@@ -518,12 +622,14 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
             report = {'algorithm':'restricted_differentiable_physical_rollout_policy_gradient','checkpoint_algorithm':'external_physical_policy_optimization',**refs,
                 'resolved_config':resolved,'original_evaluation_config':original,'rollout_domain_checks_passed':True,'domain':resolved['domain'],
                 'physical_interface':i.to_dict(),'physical_binding':binding,'gradient_semantics':qualification.get('gradient_semantics'),
-                'initialized_from_actual_imitation':True,'initial_weights_sha256':_state_hash(initial_state),'initial_imitation_bundle_weights_sha256':file_hash(selected['policy_root']/'bundle/model.pt'),
+                'initialized_from_actual_imitation':from_imitation,'initial_weights_sha256':_state_hash(initial_state),
+                'initial_actor_bundle_weights_sha256':seed_info['actor_weight_sha256'],
+                'initial_imitation_bundle_weights_sha256':seed_info['actor_weight_sha256'] if from_imitation else None,
                 'first_update_in_this_run':first_update,'trained_epochs':len(log),'optimizer_updates':updates,'resumed_from_epoch':start,'training_signature':canonical_hash(contract),
                 'training_trajectory_ids':groups.tolist(),'validation_trajectory_ids':[row['trajectory_id'] for row in plan['trajectories'] if row['split']=='validation'],
-                'selection':'prediction_model_validation_only_including_unchanged_imitation_baseline','baseline_predictor_validation':baseline_validation,'selected_predictor_validation':selected_validation,
-                'selected_imitation_baseline':_state_hash(best_state)==_state_hash(initial_state),'learned_critic':False,'ppo':False,'sac':False,
-                'model_parameters_frozen':all(not p.requires_grad for p in model.parameters()),'trainable_parameters':'only actual imitation raw MLP Parameters',
+                'selection':'prediction_model_validation_only_including_frozen_initial_actor','baseline_predictor_validation':baseline_validation,'selected_predictor_validation':selected_validation,
+                'selected_initial_actor':_state_hash(best_state)==_state_hash(initial_state),'selected_imitation_baseline':from_imitation and _state_hash(best_state)==_state_hash(initial_state),
+                'learned_critic':False,'ppo':False,'sac':False,'model_parameters_frozen':all(not p.requires_grad for p in model.parameters()),'trainable_parameters':'only Actor MLP Parameters',
                 'test_used_for_updates_or_checkpoint_selection':False,'original_plant_closed_loop':'not_run','policy_activation':'not_changed','requires_original_plant_gate':True,
                 'resource_boundary':{'max_logical_rollout_activations':5_000_000,'max_model_parameters':2_000_000,'max_model_state_values':8_000_000,
                     'estimate':'effective_batch*horizon*plant_substeps*(sum(policy widths)+sum(model Linear input/output widths)+nx+ny+nu+nd)*8'},
@@ -531,13 +637,16 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
             report.update(best_epoch=max((e['epoch'] for e in log if e['selected_by_validation']),default=0),
                           last_weights_sha256=last_sha,selected_weights_sha256=_state_hash(best_state),
                           initial_action_parity='exact_same_immutable_weights_and_feature_contract')
+            if epoch_zero_original is not None:
+                report['epoch_zero_original'] = {'file':'epoch-zero-original.json','sha256':file_hash(stage.root/'epoch-zero-original.json'),
+                                                 'status':epoch_zero_original['status']}
             report['expert_validation_trajectory_ids']=report['validation_trajectory_ids']
             if track_primary:
                 output = model.interface.outputs[tracking_index(evaluation, model.interface)]
                 report.update(checkpoint_metric='tracking_rmse', tracking_output=output.name, tracking_unit=output.unit,
                               selection='minimum_validation_RMSE_passing_frozen_physical_and_baseline_relative_gates',
-                              effort_reference='frozen_imitation_on_same_predictor_start_window_and_noise_no_expert_calls',
-                              optimization_objective='mean_start_window_RMSE_in_output_spans_plus_matched_imitation_RMS_budget_excess_and_existing_protections')
+                              effort_reference='frozen_initial_actor_on_same_predictor_start_window_and_noise_no_expert_calls',
+                              optimization_objective='mean_start_window_RMSE_in_output_spans_plus_matched_initial_actor_RMS_budget_excess_and_existing_protections')
             if original.get('condition_source')=='fresh_holdout':
                 report['validation_trajectory_ids']=[]
             report['checkpoint_validation_conditions']=[
@@ -549,7 +658,20 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
                 report['replay']['last_committed_checkpoint_bytes']=current_checkpoint(stage.root).stat().st_size
                 report['baseline_predictor_training']=baseline_training
                 report['original_plant_closed_loop']='student_training_only' if replay.state['total_steps'] else 'not_run'
+                if replay.settings['mode'] == 'online':
+                    report['replay'].update(
+                        domain_audit_file=journal.filename,
+                        domain_draw_fields=['source','episode_id','start_step','window_steps'],
+                        rejection_extra_field='reason',
+                        drawn_starts=sum(row.get('replay_domain_draws',0) for row in log),
+                        rejected_starts=sum(row.get('replay_domain_rejected',0) for row in log),
+                        max_draws_per_requested_start=4)
+            if epoch_zero_original is not None and epoch_zero_original.get('student_steps',0):
+                report['original_plant_closed_loop'] = ('initial_actor_validation_and_student_training'
+                    if replay is not None and replay.state['total_steps'] else 'initial_actor_validation')
+            from .inspection import pgac_report_summary
+            atomic_json(stage.root/'pgac-summary.json',pgac_report_summary(report))
             atomic_json(stage.root/'report.json',report); atomic_json(stage.root/'training_log.json',log); context.check()
             return stage.publish({'status':'verified','scope':'numerical_candidate_only','original_plant_gate':'pending','predictor_feasible':selected_validation['hard_feasible'],
-                'checks':['qualified_differentiable_model','exact_imitation_initialization','current_full_state_causal_features','inherited_projection','bounded_real_rollout_gradients','validation_only_selection']},
+                'checks':['qualified_differentiable_model','exact_frozen_actor_initialization','current_full_state_causal_features','inherited_projection','bounded_real_rollout_gradients','validation_only_selection']},
                 source={'algorithm':report['algorithm'],**refs,'requires_original_plant_gate':True},activate=False)

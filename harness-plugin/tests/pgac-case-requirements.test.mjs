@@ -119,6 +119,8 @@ test('three PGAC operations use actual immutable numeric dependencies and matchi
  assert.deepEqual(frozen,evaluationSchema);
  const objective=tracking.config.original_evaluation.evaluation;
  assert.deepEqual(validateJsonSchemaValue(frozen,objective),[]);
+ assert.deepEqual(validateJsonSchemaValue(frozen,{...objective,max_tracking_rmse_expert_ratio:1.05}),[]);
+ assert.equal(frozen.oneOf[1].properties.max_tracking_rmse_expert_ratio.exclusiveMinimum,0);
  assert.deepEqual(validateJsonSchemaValue(frozen,{q:1,r:0,s:0}),[]);
  for(const field of ['max_action_rms_relative_increase','max_increment_rms_relative_increase']){
    const incomplete={...objective};delete incomplete[field];

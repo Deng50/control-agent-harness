@@ -5,6 +5,7 @@ const scopeNames = { signals: '信号、材料与接口', sampling: '采样与�
 const batchNames = {trial:'试采',full:'全量采样',run:'本次执行'};
 const grantStates = {pending:'待授权',active:'可用',running:'正在执行',expired:'已到期',consumed:'额度已用完',revoked:'已撤销'};
 const fieldNames = { interface: '接口', signals: '信号', features: '输入特征', targets: '预测目标', states: '状态',
+  trajectories: '轨迹数', control_steps: '专家控制步数',
   controls: '控制量', outputs: '输出', disturbances: '扰动', name: '名称', unit: '单位', task: '学习目标',
   sample_time: '采样周期', timestep: '步长', worksheet: '工作表', split: '数据划分', scaler: '数据缩放',
   hidden_dims: '隐藏层宽度', learning_rate: '学习率', batch_size: '批量大小', epochs: '目标轮次', seed: '随机种子',
@@ -43,6 +44,7 @@ export function ConfirmationCard({ card, disabled, onConfirm, onRefresh, inChat=
         {changes.length > 0 && <div className="control-review-changes"><strong>与上一版的差异</strong><ul>
           {changes.map(change => <li key={change.path}>{change.path}：{valueText(change.before)} → {valueText(change.after)}</li>)}
         </ul></div>}
+        {row.collection_budget && <div><strong>按工况合计的采集量</strong><Fields value={row.collection_budget}/></div>}
         <Fields value={payloadOf(row)}/>
         {row.effective_settings && <div><strong>实际训练参数（含自动取值）</strong>
           <Fields value={row.effective_settings}/></div>}

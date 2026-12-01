@@ -156,7 +156,7 @@ def propose_plan_batch(workspace, intent_id: str, requirements: list[dict], reti
                           or requirements[0].get("reviewPayload", {}).get("operation") != "prepare_supervised_dataset"):
         raise ContractError("Only a preparation-only review may retire its previously proposed training stage")
     from .case_requirements import validate_review_settings
-    effective = validate_review_settings(requirements)
+    effective = validate_review_settings(requirements, workspace)
     directory = _directory(workspace)
     directory.mkdir(parents=True, exist_ok=True)
     with kernel_mutex(directory / "plans.mutex", wait_seconds=5):

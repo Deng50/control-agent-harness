@@ -220,6 +220,39 @@ class InspectionTests(unittest.TestCase):
         self.assertFalse(preview["display_summary"]["metrics_recomputed"])
         self.assertEqual(len(__import__('json').loads(path.read_text())["test"]["runs"][0]["trajectory"]), 1000)
 
+    def test_large_pgac_preview_keeps_seed_decision_and_audit_location(self):
+        from control_harness.inspection import pgac_report_summary
+        gate = {"regressing_trajectory_ids":list(range(10))}
+        rows = [{"trajectory_id":i,"family":"takeover","tracking_rmse":{"imitation":.08,"candidate":.1}} for i in range(10)]
+        names = [{"name":f"takeover-{i}","split":"test"} for i in range(10)]
+        summary = pgac_report_summary({"original_evaluation_config":{"scenarios":names},"engineering_objective":{"gates":{"test":gate},
+                                      "candidate_vs_imitation":{"test":{"per_scenario":rows}}}})
+        failure = summary["engineering_objective"]["gates"]["test"]
+        self.assertEqual(failure["regressing_trajectory_count"],10)
+        self.assertEqual(failure["regressing_trajectories"],[{**row,"name":names[i]["name"]} for i,row in enumerate(rows[:8])])
+        path = Path(self.temp.name) / "report.json"
+        report = {"algorithm":"restricted_differentiable_physical_rollout_policy_gradient",
+                  "training_seed":{"initialization":"imitation","source_status":"rejected","release_eligible":False},
+                  "best_epoch":3,"replay":{"mode":"online"},
+                  "log":[{"epoch":3,"replay_domain_batches":[{"draws":8000,"accepted":[["expert",7,5,4]]*8000}]}]}
+        atomic_json(path,report)
+        self.assertGreater(path.stat().st_size,650000)
+        preview = report_preview(path)
+        self.assertEqual(preview["best_epoch"],3)
+        self.assertEqual(preview["training_seed"],report["training_seed"])
+        self.assertNotIn("replay_domain_batches",preview["log"][0])
+        self.assertIn("training_log.json",preview["display_summary"]["domain_audit"])
+        release = {"algorithm":"differentiable_physical_rollout_policy_gradient","final_acceptance":{"approved":False},
+                   "selected_version":None,"training_seed":report["training_seed"],
+                   "engineering_objective":{"gates":{"test":{"passed":False,"checks":{"expert_tracking_limit":False}}}}}
+        summary = path.with_name("pgac-summary.json")
+        atomic_json(summary,pgac_report_summary(release))
+        with path.open("wb") as handle:
+            handle.truncate(65*1024*1024)
+        preview = report_preview(path,summary_path=summary)
+        self.assertFalse(preview["final_acceptance"]["approved"])
+        self.assertFalse(preview["engineering_objective"]["gates"]["test"]["checks"]["expert_tracking_limit"])
+
     def test_operations_dispatch_and_explicit_derivative_training_rejection(self):
         result = run_operation({"workspace": str(self.workspace.path), "operation": "prepare_handoff", "inputs": {"artifact_id": self.data}})
         self.assertEqual(result["handoff"]["operation"], "train_residual")

@@ -14,7 +14,8 @@ const path = str('Absolute local file path readable by the Session sandbox');
 const seed = integer('Deterministic random seed', 0);
 const physicalSchedule = {
   family: str('Training or evaluation family for grouped sampling and reporting'),
-  reference_sequence: matrix, disturbance_sequence: matrix,
+  reference_sequence: array(vector,'Optional one physical reference vector per decision (exactly steps rows); row 0 must equal reference. Omit for a constant target.'),
+  disturbance_sequence: array(vector,'Optional one physical disturbance vector per decision (exactly steps rows); row 0 must equal disturbance. Omit for a constant disturbance.'),
   observation_noise_std: vector, noise_seed: seed,
 };
 const scenario = object({ name: str('Unique condition label'), initial_state: vector, reference: vector,
@@ -333,6 +334,7 @@ operations.collect_external_expert=spec('Collect closed-loop demonstrations dire
     'The supported pair is Python expert plus Python/registered Torch plant, or MATLAB expert plus MATLAB/flat supported Simulink plant. Mixed execution backends require a supported explicit bridge.',
     'Expert period must be an integer multiple of plant dt. Hold the action across plant subticks and check every applied transition; action-rate bounds are per expert update.',
     'Every scenario supplies an actual initial previous action. If explicit split is used, all scenarios provide it and all three groups are nonempty; otherwise a new whole-trajectory split is recorded.',
+    'Use distinct physical conditions across all trajectories. Changing only the label, split, number of decisions or an ineffective noise seed repeats the same physical condition.',
     'No internal MPC design or reserved internal-controller provenance is invented. Failed status, nonfinite values or constraint breaches stop the batch and preserve its valid prefix.',
     'Default student features use declared available channels. Simulation-only observations require explicit selection and retain their deployment limitation; raw hidden state and expert memory are diagnostic only.'],
   'external_expert_dataset with causal DataInterface, action constraints, memory/status trace and frozen source versions; one native local MATLAB batch for the MATLAB route');
@@ -351,6 +353,10 @@ operations.import_expert_data=spec('Import existing expert-action recordings wit
     'Actuator/rate constraints must be explicitly supplied; observed data extrema do not define hardware limits. Physical context may be null and does not invent nx/nu/ny from feature widths.'],
   'external_expert_dataset with DataInterface, declared actuator constraints, new or explicit recording split and source mapping; training is a separate stage');
 
+operations.recommend_imitation_network=spec('Read the frozen feature and action order, training row count and training-only scaling metadata; suggest a compact MLP before training approval.',
+  object({dataset:artifact},['dataset']),object(),
+  ['Use for architecture advice after expert collection. It fits zero models and does not evaluate held-out labels.'],
+  'Dimensions, units, proposed hidden width, activation, parameter count and training-data basis; validation accuracy remains unmeasured.');
 operations.train_external_imitation=spec('Train and export an MLP directly from external expert-action data; no internal MPC design or physical model prerequisite.',
   object({dataset:artifact},['dataset']),object({network:{type:'object',additionalProperties:true,description:'S05 CPU float64 MLP settings: hidden_dims,activation,learning_rate,batch_size,epochs,patience,seed,weight_decay,min_delta,grad_clip,input_dim,output_dim; outer resume only. max_test_nrmse is not an inner setting.'},
     max_test_action_nrmse:{oneOf:[num('Nonnegative per-action deployed NRMSE gate',{minimum:0}),vector]},
@@ -447,6 +453,7 @@ const pgacEvaluationMetric={oneOf:[
   object({...pgacEvaluationTerms,primary_metric:{type:'string',const:'quadratic',description:'Default primary metric when omitted.'}},['q','r','s']),
   object({...pgacEvaluationTerms,
     primary_metric:{type:'string',const:'tracking_rmse',description:'Equal-condition mean of the selected output RMSE in physical units.'},
+    max_tracking_rmse_expert_ratio:num('Optional maximum candidate mean tracking RMSE as a multiple of the MPC expert on the same original conditions.',{exclusiveMinimum:0}),
     tracking_output:str('Physical output name. Required for tracking_rmse with multiple outputs.'),
     max_action_rms_relative_increase:num('Required for tracking_rmse. Maximum fractional increase in mean scenario RMS of actions normalized by control range versus imitation.',{minimum:0}),
     max_increment_rms_relative_increase:num('Required for tracking_rmse. Same limit for per-decision action increments using each controller’s own previous action.',{minimum:0})},
@@ -457,17 +464,28 @@ const originalPgacEvaluationConfig=object({scenarios:array(object({...physicalSc
   evaluation:pgacEvaluationMetric,
   benchmark:object({warmup:integer('Untimed calls'),repeats:integer('Timed calls'),batch_size:{const:1},threads:{const:1}}),
   plan_refs:{type:'object',additionalProperties:true}},['scenarios','evaluation']);
-operations.optimize_external_policy=spec('Fit an inactive restricted physical-rollout policy candidate from actual external imitation weights and a qualified differentiable model.',
+const randomActorSeed={seed:{...seed,maximum:2**32-1},hidden_dims:{...array({...integer('Hidden layer width'),maximum:65536}),maxItems:16},
+  activation:{type:'string',enum:['tanh','relu','silu'],description:'Actor hidden activation; default tanh.'}};
+operations.prepare_pgac_seed=spec('Prepare an inactive PGAC training seed on a verified executable expert dataset.',
+  object({dataset:artifact},['dataset']),
+  {type:'object',properties:{initialization:{enum:['imitation','random']},source_policy:artifact,...randomActorSeed},oneOf:[
+    object({initialization:{type:'string',const:'imitation'},source_policy:artifact},['initialization','source_policy']),
+    object({initialization:{type:'string',const:'random'},...randomActorSeed},['initialization','seed','hidden_dims'])
+  ]},
+  ['For imitation, name the exact stored source_policy on this dataset. An offline action-accuracy rejection alone can qualify after an integrity and lineage check. Preserve the original verdict.',
+   'For a random Actor, specify its reproducible initialization and bind the dataset interface, scaler and action projection.'],
+  'external_pgac_seed: an inactive training input only. It cannot be selected for delivery or fallback.');
+operations.optimize_external_policy=spec('Fit an inactive physical-rollout candidate from actual external imitation weights or an external_pgac_seed and a qualified differentiable model.',
   object({policy:artifact,model:artifact,validation:artifact},['policy','model','validation']),
   object({...training,horizon:integer('Control decisions in the differentiable rollout'),q:num('Positive normalized tracking loss weight; tracking_rmse uses the selected output window RMSE divided by its range',{exclusiveMinimum:0}),
     r:num('Nonnegative action loss weight; tracking_rmse penalizes excess above the paired imitation action budget',{minimum:0}),
     s:num('Nonnegative increment loss weight; tracking_rmse penalizes excess above the paired imitation increment budget',{minimum:0}),
     imitation_weight:num('Nonnegative first-action imitation anchor',{minimum:0}),constraint_weight:num('Nonnegative normalized state/output penalty',{minimum:0}),
     replay:replayTrainingConfig,domain:rolloutDomain,original_evaluation:originalPgacEvaluationConfig,plan_refs:{type:'object',additionalProperties:true}},['horizon','q','r','s','domain','original_evaluation','plan_refs']),
-  ['Use the exact external_imitation_policy and its executable original expert/Plant ancestry, current causal features and complete declared state observation mapping.',
+  ['Choose the exact verified external_imitation_policy or a prepared external_pgac_seed. Both require executable original expert/Plant ancestry, current causal features and a complete declared state observation mapping.',
     'The differentiable_validation must qualify this exact rollout-model version and original Plant. Every x/u/d substep remains inside its reviewed domain.',
     'For online simulation use replay.mode=online and specify training conditions and budgets. Python Plant student steps refresh episode replay. balanced_starts changes sampling alone, expert_segments replays recorded schedules, and omitting replay uses the established expert-row path.',
-    'Raw policy parameters start from the actual imitation tensors. Only the policy network is trained; normalization, actuator/rate projection and model parameters stay bound.',
+    'Measure the exact initial Actor at epoch zero before the first update. Only the policy network is trained; normalization, actuator/rate projection and model parameters stay bound.',
     'Freeze the primary metric, actuator budgets, worst-case threshold and validation/test conditions before fitting. Predictor validation selects one checkpoint; original-Plant acceptance is a later stage.',
     'This is restricted differentiable physical rollout optimization with imitation protection, not an implemented learned Critic/PPO/SAC algorithm.'],
   'Inactive external_pgac_candidate with real Adam/RNG checkpoint, initial/selected raw weights, gradient/domain evidence and standalone bundle; no approval or activation before original-Plant evaluation');
@@ -475,8 +493,8 @@ operations.evaluate_external_pgac=spec('Validate the one frozen PGAC candidate o
   object({candidate:artifact},['candidate']),{...originalPgacEvaluationConfig,required:['scenarios','evaluation','plan_refs']},
   ['Supply exactly the original_evaluation_config frozen by the candidate before fitting, including all bound validation/test conditions and objective.',
     'Expert, imitation and candidate each run autonomous own-state/own-action trajectories with the same original source, control period, previous action and conditions.',
-    'Original validation accepts a feasible better candidate or retains a feasible baseline; if neither qualifies, report no approved fallback.',
-    'Write the selection before any test rollout. Final test accepts or rejects only that fixed version; it cannot select a different epoch. Rejection preserves an actually feasible original baseline.',
+    'Only a delivery-eligible verified imitation baseline may be retained. For a research seed, accept the candidate through original validation and blind testing or report no approved version.',
+    'Write the selection before any test rollout. Final test accepts or rejects only that fixed version; it cannot select a different epoch. Persist every original verdict and the actual selection.',
     'MATLAB uses one request-bound local comparison batch with validation selection before test; no per-step MCP or undeclared Engine.'],
   'external_optimized_policy containing selected actual weights, source/selection records and three-version physical comparisons; activation requires actual original-Plant gates');
 

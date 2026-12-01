@@ -171,6 +171,54 @@ class PgacGradientTests(unittest.TestCase):
         with torch.no_grad(): parameter[1] += h
         self.assertAlmostEqual(float(gradient[1]), (plus-minus)/(2*h), places=8)
 
+    def test_online_domain_refill_retains_only_complete_valid_windows_and_their_exact_gradient(self):
+        from control_harness.pgac_replay import SegmentSampler
+        from control_harness.restricted_pgac import _qualified_online_loss, _segment_loss
+
+        class Sampler:
+            settings = {'mode':'online'}
+            batch = staticmethod(SegmentSampler.batch)
+        sampler = Sampler()
+        settings = {**self.settings, 'batch_size':2,'original_evaluation':{'evaluation':{}}}
+        ep = {'source':'expert','id':8,'x':self.x,'u':self.expert,'previous_u':self.previous,
+              'reference':self.reference,'d':self.d,'noise':torch.zeros((2,4),dtype=torch.float64)}
+        bad = {**ep, 'id':9,'source':'student','x':self.x.clone()}
+        bad['x'][0,1] = 2.2
+        baseline = load_external_policy(self.root/'bundle')
+        good = {1:[(ep,0),(ep,1)]}
+        calls = []
+        def refill(count):
+            calls.append(count)
+            return {1:[(ep,1)]}
+        loss,terms,audit = _qualified_online_loss(self.policy,self.model,sampler,{1:[(ep,0),(bad,0)]},
+            settings,2,OperationContext(),baseline,refill=refill)
+        direct,expected = _segment_loss(self.policy,self.model,sampler,good,{**settings,'horizon':1},2,
+                                        OperationContext(),baseline_policy=baseline)
+        self.assertEqual(calls,[1])
+        self.assertEqual(audit['accepted'],[['expert',8,0,1],['expert',8,1,1]])
+        self.assertEqual(audit['draws'],3)
+        self.assertEqual(audit['rejected'][0][:4],['student',9,0,1])
+        self.assertIn('x[1]',audit['rejected'][0][4])
+        for name in expected:
+            self.assertAlmostEqual(terms[name],expected[name],places=14)
+        parameter = self.policy.network[-1].bias
+        torch.testing.assert_close(torch.autograd.grad(loss,parameter)[0],torch.autograd.grad(direct,parameter)[0])
+        # Even when the current Actor is in-domain, a frozen Actor violating its matched
+        # effort window must not provide an out-of-domain counterfactual reference.
+        with torch.no_grad():
+            baseline.network[-1].bias.fill_(20.)
+        settings = {**settings,'domain':{**self.domain,'u':[[-.15,.15]]*2}}
+        events = []
+        context = OperationContext(emit=events.append)
+        with self.assertRaisesRegex(RolloutDomainError,'after 4 draws') as stopped:
+            _qualified_online_loss(self.policy,self.model,sampler,{1:[(ep,0)]},settings,2,context,baseline,
+                                   refill=lambda n:{1:[(ep,0)]})
+        self.assertEqual(events[-1]['draws'],4)
+        self.assertEqual(stopped.exception.audit['accepted'], [])
+        self.assertTrue(all('Frozen Actor' in row[-1] for row in stopped.exception.audit['rejected']))
+        self.assertIsNone(_qualified_online_loss(self.policy,self.model,sampler,{1:[(ep,0)]},
+                                                settings,2,context,baseline)[0])
+
     def test_nonfinite_differentiable_model_fault_is_rejected_before_an_optimizer_update(self):
         class NumericalFault(torch.nn.Module):
             interface=self.model.interface
@@ -350,6 +398,66 @@ class RestrictedPgacTrainingTests(unittest.TestCase):
             self.assertEqual(len(actual),len(expected))
             for a,b in zip(actual,expected):self.assert_nested_equal(a,b)
         else:self.assertEqual(actual,expected)
+
+    def test_random_actor_replays_online_and_reuses_measured_epoch_zero_on_resume(self):
+        from control_harness.pgac_seed import prepare_pgac_seed
+        from control_harness.reporting import prepare_bundle_archive
+        settings = dict(initialization='random', seed=93, hidden_dims=[4], activation='tanh')
+        active = dict(self.ws.manifest['active'])
+        fresh = prepare_pgac_seed(self.ws, self.dataset, settings)
+        root, meta = self.ws.resolve(fresh)
+        self.assertEqual([p['id'] for p in meta['parents']], [self.dataset])
+        self.assertIsNone(meta['source']['source_policy'])
+        with self.assertRaises(ContractError):
+            prepare_bundle_archive(self.ws, fresh)
+        weight = load_external_policy(root).network.state_dict()
+        for seed in (93, 94):
+            other = prepare_pgac_seed(self.ws, self.dataset, {**settings, 'seed':seed})
+            actual = load_external_policy(self.ws.resolve(other)[0]).network.state_dict()
+            self.assertEqual(all(torch.equal(weight[k], actual[k]) for k in weight), seed == 93)
+        self.policy = fresh
+        config = {**self.config, 'replay': {'mode':'online'}, 'epochs':2}
+        events = []
+        def stop(event):
+            events.append(event)
+            if event.get('stage') == 'restricted_pgac_training' and event['epoch'] == 1:
+                raise Cancelled('Stop after one completed update epoch')
+        with self.assertRaises(Cancelled):
+            self.train(config, OperationContext(emit=stop))
+        checkpoint = Path(events[-1]['checkpoint'])
+        expected = torch.load(checkpoint, weights_only=True)['epoch_zero_original']
+        audit = checkpoint.parent/'replay-domain.jsonl'
+        committed = audit.read_bytes()
+        audit.write_bytes(committed.replace(b'"epoch":1',b'"epoch":2',1))
+        with self.assertRaisesRegex(ContractError, 'audit prefix differs'):
+            self.train({**config, 'resume_checkpoint':str(checkpoint)})
+        audit.write_bytes(committed+b'partial second epoch')
+        with patch('control_harness.external_pgac_evaluation.epoch_zero_original_validation', side_effect=AssertionError):
+            candidate_id, candidate, _, report = self.train({**config, 'resume_checkpoint':str(checkpoint)})
+        with self.assertRaises(ContractError):
+            prepare_bundle_archive(self.ws, candidate_id)
+        self.assertEqual(read_json(candidate/'epoch-zero-original.json'),expected)
+        self.assertEqual(expected['partition'], 'validation')
+        self.assertEqual(expected['expert_solves'], 0)
+        self.assertEqual(expected['bundle_weight_sha256'],file_hash(root/'bundle/model.pt'))
+        self.assertEqual(report['training_seed']['initialization'], 'random')
+        self.assertFalse(report['initialized_from_actual_imitation'])
+        self.assertFalse(report['training_seed']['release_eligible'])
+        self.assertEqual(report['epoch_zero_original']['sha256'],file_hash(candidate/'epoch-zero-original.json'))
+        saved_audit = candidate/'replay-domain.jsonl'
+        self.assertTrue(saved_audit.read_bytes().startswith(committed))
+        self.assertNotIn(b'partial second epoch',saved_audit.read_bytes())
+        self.assertEqual(report['log'][-1]['replay_domain_cursor'], {'bytes':saved_audit.stat().st_size,'sha256':file_hash(saved_audit)})
+        self.assertNotIn('replay_domain_batches', torch.load(candidate/'latest.pt',weights_only=True)['log'][-1])
+        _, continuous, _, full = self.train(config)
+        self.assertEqual(file_hash(continuous/'replay-domain.jsonl'),file_hash(saved_audit))
+        self.assertEqual(full['log'],report['log'])
+        self.assertEqual(full['last_weights_sha256'],report['last_weights_sha256'])
+        self.assert_nested_equal(torch.load(candidate/'initial_actor_state.pt',weights_only=True), weight)
+        self.assertNotEqual(report['initial_weights_sha256'], report['last_weights_sha256'])
+        self.assertGreater(report['optimizer_updates'], 0)
+        self.assertGreater(report['log'][-1]['student_control_steps'], 0)
+        self.assertEqual(self.ws.manifest['active'],active)
 
     def test_actual_imitation_weights_only_raw_network_optimized_and_candidate_stays_inactive(self):
         baseline_root,_=self.ws.resolve(self.policy);before=file_hash(baseline_root/'bundle/model.pt');active=copy.deepcopy(self.ws.manifest['active'])

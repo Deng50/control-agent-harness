@@ -24,3 +24,15 @@ $expert = '../素材/pgac/spring-damper-ppt-20261030/artifacts/expert_dataset-50
 python -m controlkit.expert_import $expert --split cases/spring/split.json --dt 0.2 --force 4 --initial 0 --out runs/archive-import/data.json
 python -m controlkit.policy imitate --data $expert --manifest runs/archive-import/data.json --out runs/archive-import/imitation
 ```
+
+## 两份精度拒收权重的在线微调
+
+Harness 的独立弹簧实验从两份仅因离线动作误差而拒收的 Actor 开始。开发验证各 12 条，封存盲测共 24 条，两组使用相同初态、噪声和外生序列。每组 18 轮、216 次 Adam 更新、2,640 步学生原对象采集，微调新增专家求解 0 次。开盲前按开发验证选择第二个起点的第 18 轮。
+
+| 盲测版本 | 平均位移 RMSE (m) | 控制力 RMS (N) | 每拍力增量 RMS (N) |
+|---|---:|---:|---:|
+| MPC | 0.131649 | 0.975945 | 0.418324 |
+| 起点 1 → PGAC | 0.138265 → 0.134890 | 0.933106 → 0.977850 | 0.361470 → 0.408257 |
+| 起点 2 → PGAC | 0.138454 → 0.133868 | 0.964436 → 0.980569 | 0.341646 → 0.395329 |
+
+这批轨迹均无硬约束越界。第一组在一条非零控制力接管轨迹上的 RMSE 增加 7.63%，超过预设的 5%，保留拒收。第二组 24 条均改善，相对自己的起点平均改善 3.31%，通过原对象和独立包重放。该机单样本控制器中位耗时为 MPC 96.85 µs、第二组 PGAC 627.50 µs。推理时间仍满足 0.2 s 控制周期。复现入口为 Harness 的 `scripts/bench_pgac_seed_release.py`，需保有原始权重和该次实验登记的源对象。

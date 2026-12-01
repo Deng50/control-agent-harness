@@ -406,6 +406,33 @@ def import_expert_data(workspace, material_id, config, context=None):
                 "source_rows_are_one_based_table_records": True})
 
 
+def recommend_imitation_network(workspace, artifact_id, config):
+    """Size a compact starting MLP from sealed schema and train-only scaler metadata."""
+    if config:
+        raise ContractError("Architecture recommendation takes a dataset and empty config")
+    root, metadata = workspace.resolve(artifact_id, kind="external_expert_dataset")
+    interface = DataInterface.parse(metadata["interface"])
+    dataset, scaler = read_json(root / "dataset.json"), read_json(root / "scaler.json")
+    rows = scaler.get("fit_samples")
+    if scaler.get("fit_split") != "train" or type(rows) is not int or rows <= 0:
+        raise ContractError("Expected a scaler tied to a nonempty training partition")
+    nx, ny = interface.input_dim, interface.output_dim
+    constants = scaler["X"]["constant_columns"] if scaler["method"] != "none" else None
+    varying = nx - len(constants or [])
+    # Heuristic for a first one-hidden-layer tanh network. Include biases in the
+    # count; the row budget is a rough size bound, not an independent sample count.
+    width = max(4, min(32, 2 * (varying + ny), (rows - ny) // (nx + ny + 1)))
+    parameter_count = width * (nx + ny + 1) + ny
+    return {"operation": "recommend_imitation_network", "dataset_id": artifact_id,
+            "basis": "train_only_scaler_and_signal_contract", "training_rows": rows,
+            "training_constant_feature_indices": constants,
+            "feature_order": dataset["feature_order"], "target_order": dataset["target_order"],
+            "proposed_network": {"input_dim": nx, "output_dim": ny, "hidden_dims": [width], "activation": "tanh"},
+            "parameter_count": parameter_count, "dense_weight_multiplications": width * (nx + ny),
+            "tanh_evaluations": width, "fits_performed": 0, "requires_training_confirmation": True,
+            "interpretation": "Rows within a trajectory are correlated. Parameter and row counts describe size, not generalization risk. Accuracy and inference latency are unmeasured."}
+
+
 def read_external_expert_dataset(workspace, artifact_id):
     """S10-ready bounded core arrays; Workspace validates every artifact byte."""
     from .supervised import _load_bounded_npz

@@ -108,6 +108,14 @@ def artifact_delivery(workspace, artifact_id):
     status = {'verified': 'artifact_ready', 'stale': 'partial', 'rejected': 'failed'}[row['status']]
     details = '已核对登记文件；尚无本次交付目标的独立验收记录。'
     missing = []
+    if meta['kind'] in {'external_pgac_seed','external_pgac_candidate'}:
+        manifest, status = None, 'partial'
+        missing.append('original_plant_pgac_acceptance')
+        details = '已冻结训练用 Actor 或数值候选。最终交付需要原对象独立验收。'
+    if meta['kind'] == 'external_imitation_policy' and meta['validation']['status'] == 'rejected':
+        manifest = None
+        missing.append('imitation_acceptance')
+        details = '模仿学习验收未通过。权重和报告保留在原工作区。'
     from .inspection import MODEL_KINDS, artifact_capabilities
     if meta['kind'] in MODEL_KINDS | {'controller', 'controller_design'}:
         # 与预检、交接复用同一份真实文件要求，共享已经核对的闭包。
@@ -297,6 +305,10 @@ def read_report_arrays(workspace,artifact_id,name,selection):
 def _bundle(workspace,artifact_id,maximum):
     if type(maximum)is not int or not 1<=maximum<=MAX_BUNDLE_BYTES:raise ContractError('Bundle byte limit must be explicit and no more than48MiB')
     root,metadata=_artifact(workspace,artifact_id);bundle=root/'bundle'
+    if metadata['kind'] == 'external_imitation_policy' and workspace.manifest['artifacts'][artifact_id]['status'] != 'verified':
+        raise ContractError('Rejected or stale imitation weights are retained for inspection. A delivery archive requires an accepted version.')
+    if metadata['kind'] == 'external_pgac_candidate' and (metadata.get('source',{}).get('training_seed') or read_json(root/'policy.json').get('training_seed',{})).get('release_eligible') is False:
+        raise ContractError('A research PGAC candidate requires original-plant acceptance before a delivery archive can be issued.')
     if metadata['kind'] not in _EXPORT_KINDS or not bundle.is_dir():raise ContractError('This artifact has no published standalone model/controller bundle; data files are not model exports')
     _no_alias(root,bundle)
     choices=[name for name in _MANIFESTS if 'bundle/'+name in metadata['files']]

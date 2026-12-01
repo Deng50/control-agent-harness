@@ -97,6 +97,25 @@ class ExternalImitationTests(unittest.TestCase):
             for first, second in zip(actual, expected): self.assert_nested_equal(first, second)
         else: self.assertEqual(actual, expected)
 
+    def test_recommendation_uses_training_metadata_without_opening_arrays_or_fitting(self):
+        from unittest.mock import patch
+        from control_harness.operations import run_operation
+        dataset = self.dataset()
+        before = (self.ws.path / "manifest.json").read_bytes()
+        req = {"operation": "recommend_imitation_network", "workspace": str(self.ws.path),
+               "inputs": {"dataset": dataset}, "config": {}}
+        with patch("numpy.load", side_effect=AssertionError("Architecture advice opened raw samples")), \
+                patch("control_harness.supervised.train_supervised", side_effect=AssertionError("Unexpected fit")):
+            result = run_operation(req, OperationContext())
+        self.assertEqual((self.ws.path / "manifest.json").read_bytes(), before)
+        self.assertEqual(result["training_rows"], 36)
+        self.assertEqual(result["fits_performed"], 0)
+        self.assertTrue(result["requires_training_confirmation"])
+        net = result["proposed_network"]
+        self.assertEqual([net["input_dim"], net["output_dim"]], [4, 2])
+        self.assertEqual(result["parameter_count"], (4 + 1) * net["hidden_dims"][0] + (net["hidden_dims"][0] + 1) * 2)
+        self.assertEqual([v["signal"] for v in result["target_order"]], ["action_a", "action_b"])
+
     def test_real_configurable_mlp_with_arbitrary_data_interface_and_saved_test_predictions(self):
         source = self.dataset(); artifact, root, meta, report = self.train(source)
         from control_harness.external_policy import load_external_policy
@@ -134,6 +153,60 @@ class ExternalImitationTests(unittest.TestCase):
         self.assertTrue(any(value > 0 for value in report["offline"]["test"]["raw"]["nrmse"]))
         self.assertEqual(report["offline"]["test"]["projected"]["nrmse"], [0., 0.])
         self.assertFalse(report["raw_metrics_gate_requested"])
+
+    def test_training_only_seed_freezes_exact_accuracy_rejection_without_promoting_it(self):
+        from control_harness.external_policy_evaluation import _selection
+        from control_harness.operations import run_operation
+        from control_harness.pgac_seed import prepare_pgac_seed
+        from control_harness.reporting import prepare_bundle_archive
+
+        dataset = self.dataset()
+        source, root, meta, _ = self.train(dataset, {**self.config, "max_test_action_nrmse": 0.})
+        active = dict(self.ws.manifest["active"])
+        request = {"workspace": str(self.ws.path), "operation": "prepare_pgac_seed", "inputs": {"dataset": dataset},
+                   "config": {"initialization": "imitation", "source_policy": source}}
+        result = run_operation(request)
+        artifact = result["artifact_id"]
+        selection = _selection(self.ws, artifact, pgac_seed=True)
+        self.assertEqual(selection["training_seed"]["source_status"], "rejected")
+        self.assertFalse(selection["training_seed"]["release_eligible"])
+        self.assertEqual(selection["training_seed"]["source_weight_sha256"], file_hash(root / "bundle/model.pt"))
+        self.assertEqual(file_hash(selection["policy_root"] / "bundle/model.pt"), file_hash(root / "bundle/model.pt"))
+        self.assertEqual(read_json(selection["policy_root"] / "source-artifact.json"), meta)
+        other = Workspace(self.root / "transfer")
+        self.assertEqual(other.import_artifact(selection["policy_root"]), artifact)
+        self.assertNotIn(source, other.manifest["artifacts"])
+        self.assertNotIn("external_pgac_seed", other.manifest["active"])
+        self.assertEqual(_selection(other, artifact, pgac_seed=True)["training_seed"], selection["training_seed"])
+        self.assertEqual(self.ws.manifest["active"], active)
+        self.assertEqual(self.ws.manifest["artifacts"][source]["status"], "rejected")
+        self.assertIsNone(result["delivery"]["bundle_artifact"])
+        with self.assertRaises(ContractError):
+            prepare_bundle_archive(self.ws, source)
+        with self.assertRaises(ContractError):
+            prepare_bundle_archive(self.ws, artifact)
+        with self.assertRaises(ContractError):
+            _selection(self.ws, artifact)
+        with self.assertRaises(ContractError):
+            _selection(self.ws, source, pgac_seed=True)
+        with self.assertRaisesRegex(ContractError, "immutable lineage"):
+            prepare_pgac_seed(self.ws, self.dataset(unit="V"), request["config"])
+
+        # Independent published rejection for a projection failure must stay unusable.
+        with self.ws.stage("external_imitation_policy", DataInterface.parse(meta["interface"]), [dataset], {},
+                           compatible_parents=False) as stage:
+            for name in ("policy.json", "report.json"):
+                (stage.root / name).write_bytes((root / name).read_bytes())
+            unsafe = stage.publish({"status": "rejected", "failures": ["projected_action_constraints"]}, activate=False)
+        with self.assertRaisesRegex(ContractError, "Only an imitation accuracy rejection"):
+            prepare_pgac_seed(self.ws, dataset, {"initialization": "imitation", "source_policy": unsafe})
+        from control_harness.artifacts import atomic_json
+        index = self.ws.manifest
+        parent_id = meta["source"]["supervised_model"]
+        index["artifacts"][parent_id]["status"] = "rejected"
+        atomic_json(self.ws.manifest_path, index)
+        with self.assertRaisesRegex(ContractError, "Every ancestor"):
+            prepare_pgac_seed(self.ws, dataset, request["config"])
 
     def test_rejected_candidate_keeps_active_policy_and_inactive_inner_artifacts(self):
         source = self.dataset(); accepted, _, _, first = self.train(source)

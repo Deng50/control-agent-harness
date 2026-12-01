@@ -35,7 +35,7 @@ for phaseIndex=1:2
             end
             scores.(name)=quadratic_score(loaded.validation.(name),children.validation.(name).plan,manifest.evaluation,domain,guardHash);
         end
-        decision=validation_decision(scores,manifest.evaluation,manifest.candidate_eligible);
+        decision=validation_decision(scores,manifest.evaluation,manifest.candidate_eligible,manifest.baseline_release_eligible);
         selection=struct('schema_version',1,'phase','frozen_before_any_test_rollout','nonce',nonce,'request_sha256',manifest.request_sha256, ...
             'plan_hash',manifest.plan.plan_hash,'evaluation',manifest.evaluation,'decision',decision,'validation_result_sha256',hashes.validation);
         write_json(manifest.selection_path,selection,nonce);selectionSHA=file_sha256(manifest.selection_path);
@@ -61,7 +61,7 @@ write_json(manifest.result_path,result,nonce);
 certificate=struct('nonce',nonce,'status',status,'result_path',manifest.result_path,'samples',total,'stop_detection','original_S09_local_batches');
 end
 
-function decision = validation_decision(scores,evaluation,eligible)
+function decision = validation_decision(scores,evaluation,eligible,baselineReleaseEligible)
 base=scores.imitation;candidate=scores.candidate;choice=[];reason='no_approved_validation_fallback';
 better=false;
 tracking=isfield(evaluation,'primary_metric') && strcmp(evaluation.primary_metric,'tracking_rmse');
@@ -93,12 +93,22 @@ elseif eligible && candidate.feasible && base.feasible
         end
     end
 end
-if eligible&&candidate.feasible&&((~tracking && ~base.feasible)||better)
+candidateQuality=true;baseQuality=true;
+if tracking && isfield(evaluation,'max_tracking_rmse_expert_ratio')
+    hasExpert=scores.expert.feasible && isstruct(scores.expert.tracking);
+    candidateQuality=false;baseQuality=false;
+    if hasExpert
+        limit=scores.expert.tracking.tracking_rmse*evaluation.max_tracking_rmse_expert_ratio;
+        candidateQuality=isstruct(candidate.tracking) && ~tracking_less(limit,candidate.tracking.tracking_rmse);
+        baseQuality=isstruct(base.tracking) && ~tracking_less(limit,base.tracking.tracking_rmse);
+    end
+end
+if eligible&&candidate.feasible&&candidateQuality&&((~tracking && ~base.feasible)||better)
     choice='candidate';if base.feasible,reason='candidate_strictly_better_on_original_validation';else,reason='candidate_only_feasible_original_validation';end
-elseif base.feasible
+elseif baselineReleaseEligible && base.feasible && baseQuality
     choice='imitation';reason='feasible_imitation_retained_without_required_improvement';
 end
-decision=struct('choice',choice,'reason',reason,'candidate_eligible',logical(eligible),'scores',scores, ...
+decision=struct('choice',choice,'reason',reason,'candidate_eligible',logical(eligible),'baseline_release_eligible',logical(baselineReleaseEligible),'scores',scores, ...
     'comparison_atol',evaluation.comparison_atol,'selection_partition','validation','test_used',false);
 end
 

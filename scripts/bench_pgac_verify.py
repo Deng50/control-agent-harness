@@ -137,7 +137,18 @@ def main(bundle=None, archive_digest=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5:
+    if len(sys.argv) == 6 and sys.argv[4] == '--research-candidate':
+        evaluation, candidate = Path(sys.argv[1]), Path(sys.argv[5])
+        descriptor = json.loads((evaluation / 'policy.json').read_text(encoding='utf-8'))
+        metadata = json.loads((candidate / 'artifact.json').read_text(encoding='utf-8'))
+        if sys.argv[3] != 'candidate' or descriptor['candidate'] != candidate.name or metadata['kind'] != 'external_pgac_candidate':
+            raise ValueError('The evaluation and frozen research candidate must refer to the same Actor')
+        members = {path.relative_to(candidate).as_posix():hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in (candidate / 'bundle').rglob('*') if path.is_file()}
+        if members != {name:digest for name,digest in metadata['files'].items() if name.startswith('bundle/')}:
+            raise ValueError('Frozen candidate bundle differs from its artifact manifest')
+        main(candidate / 'bundle')
+    elif len(sys.argv) == 5:
         with tempfile.TemporaryDirectory(prefix="pgac-zip-check-",dir=Path(sys.argv[1]).resolve().parents[1]) as temporary:
             destination = Path(temporary)
             digest = unpack_archive(Path(sys.argv[1]), Path(sys.argv[4]), destination)

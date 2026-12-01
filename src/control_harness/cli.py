@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import sys
 import time
-import threading
 
+from .protocol_input import ProtocolInput
 from .runtime import OperationContext
 from .workspace_probe import inspect_workspace
 
@@ -34,26 +34,15 @@ def main() -> int:
         report = inspect_workspace(args.workspace.absolute())
         emit({"actor": "direct_cli", **report})
         return 0 if report["ok"] else 1
-    cancelled = threading.Event()
     context = OperationContext(emit=emit, cancel_file=args.cancel_file,
-                               deadline=time.monotonic() + args.timeout, cancelled=cancelled.is_set)
+                               deadline=time.monotonic() + args.timeout)
     try:
         if args.protocol:
-            raw_request = sys.stdin.readline()
+            protocol = ProtocolInput(sys.stdin.fileno())
+            raw_request = protocol.request()
             context.bind_raw_request(raw_request)
             request = json.loads(raw_request)
-
-            def control_reader():
-                for line in sys.stdin:
-                    try:
-                        command = json.loads(line)
-                    except ValueError:
-                        cancelled.set()
-                        return
-                    if command.get("command") == "cancel":
-                        cancelled.set()
-                cancelled.set()  # A lost owner must not leave training running indefinitely.
-
+            context.cancelled = protocol.cancelled
         else:
             request = ({"operation": "demo", "workspace": str(args.workspace), "config": {"case": args.demo}}
                        if args.demo else json.loads(sys.stdin.read() if args.stdin else args.request.read_text(encoding="utf-8-sig")))
@@ -68,9 +57,6 @@ def main() -> int:
         import torch
         from .operations import run_operation
         torch.set_num_threads(1)
-        # 先完成数值扩展模块初始化，再让后台线程阻塞读取协议管道。
-        if args.protocol:
-            threading.Thread(target=control_reader, daemon=True).start()
         emit({"event": "started", "pid": __import__("os").getpid(), "operation": request["operation"]})
         result = run_operation(request, context)
         emit({"event": "result", "result": result})

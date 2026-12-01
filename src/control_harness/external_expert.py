@@ -108,7 +108,7 @@ def build_expert_collection_plan(physical, expert_spec, config):
         raise ContractError("External expert collection requires at least five independent physical conditions")
     seed = config.get("seed", 42)
     if type(seed) is not int or not 0 <= seed <= 2**32 - 1: raise ContractError("seed must be an integer in 0..2**32-1")
-    trajectories, seen, total = [], set(), 0
+    trajectories, seen, total = [], {}, 0
     explicit_split = any(isinstance(row, dict) and "split" in row for row in scenarios)
     partitions = {name: [] for name in ("train", "validation", "test")}
     for index, scenario in enumerate(scenarios):
@@ -116,6 +116,7 @@ def build_expert_collection_plan(physical, expert_spec, config):
                 or type(scenario.get("steps")) is not int or not 1 <= scenario["steps"] <= 100000):
             raise ContractError("Unknown scenario fields or invalid explicit control-update steps")
         if "name" in scenario and (not isinstance(scenario["name"], str) or not scenario["name"].strip()): raise ContractError("Scenario name must be nonempty text")
+        label = f"scenarios[{index}] ({scenario.get('name', 'unnamed')})"
         fields = {"x0": _vector(scenario.get("initial_state"), interface.nx, "initial_state"),
             "reference": _vector(scenario.get("reference"), interface.ny, "reference"),
             "disturbance": _vector(scenario.get("disturbance"), interface.nd, "disturbance"),
@@ -123,10 +124,16 @@ def build_expert_collection_plan(physical, expert_spec, config):
         for key, variables in (("x0", interface.states), ("reference", interface.outputs), ("disturbance", interface.disturbances), ("initial_action", interface.controls)):
             try: _bounded(fields[key], variables, key)
             except ExpertFailure as error: raise ContractError(str(error)) from error
-        fields.update(normalize_schedule(scenario, interface, spec))
+        try:
+            fields.update(normalize_schedule(scenario, interface, spec))
+        except ContractError as error:
+            raise ContractError(f"{label}: {error}") from error
         fingerprint = condition_hash({**fields, "steps": scenario["steps"]})
-        if fingerprint in seen: raise ContractError("Duplicate physical expert conditions cannot be separated by names, duration, split or numeric representation")
-        seen.add(fingerprint); total += scenario["steps"]
+        if fingerprint in seen:
+            raise ContractError(f"Duplicate physical expert conditions: {label} matches {seen[fingerprint]}. "
+                                "Change the actual initial state/action or input schedule, or remove the duplicate.")
+        seen[fingerprint] = label
+        total += scenario["steps"]
         group = scenario.get("split")
         if explicit_split and group not in partitions: raise ContractError("Every scenario needs an explicit train/validation/test split when any split is declared")
         if explicit_split: partitions[group].append(index)
@@ -291,16 +298,23 @@ def _matlab_phase(workspace, expert_spec, expert_source, expert_meta, expert_mat
         result_sha256=os.environ.get("CONTROL_MATLAB_RESULT_SHA256", ""), **versions)
 
 
-def collect_external_expert(workspace, expert_id, plant_id, config, context=None, request=None):
-    context = context or OperationContext()
-    spec, expert_source, expert_meta, expert_material = _expert_selection(workspace, expert_id)
-    physical, plant_spec, plant_source, plant_meta, plant_material = _plant_selection(workspace, plant_id)
+def prepare_collection(physical, spec, plant_spec, config):
+    """Validate the exact run configuration without executing the expert or Plant."""
     plan = build_expert_collection_plan(physical, spec, config)
     interface, source_mapping = expert_data_interface(spec, config)
     matlab_expert = spec["backend"] == "matlab_function"
     matlab_plant = plant_spec is not None and plant_spec["backend"] in {"matlab_function", "simulink"}
     if matlab_expert != matlab_plant:
         raise ContractError("Mixed Python/MATLAB external expert and Plant backends require an explicit supported bridge; this operation never starts Engine or pointwise MCP")
+    return plan, interface, source_mapping
+
+
+def collect_external_expert(workspace, expert_id, plant_id, config, context=None, request=None):
+    context = context or OperationContext()
+    spec, expert_source, expert_meta, expert_material = _expert_selection(workspace, expert_id)
+    physical, plant_spec, plant_source, plant_meta, plant_material = _plant_selection(workspace, plant_id)
+    plan, interface, source_mapping = prepare_collection(physical, spec, plant_spec, config)
+    matlab_expert = spec["backend"] == "matlab_function"
     parents = [expert_id, plant_id]
     with workspace.lock("collect_external_expert"):
         result = None
@@ -314,11 +328,15 @@ def collect_external_expert(workspace, expert_id, plant_id, config, context=None
                 if result is None:
                     from .plants import _TorchAdapter
                     from .model_adapters import load_python_adapter
+                    context.progress("load_expert_adapter")
                     expert = load_external_expert(expert_source, spec, expected_file_hashes=expert_material["files"])
+                    context.progress("load_plant_adapter")
                     plant = (load_python_adapter(plant_source, plant_spec, expected_file_hashes=plant_material["files"])
                         if plant_spec else _TorchAdapter(workspace, plant_id))
                     from .trajectory_journal import TrajectoryJournal
                     journal = TrajectoryJournal(stage, context, plan, physical.sample_time)
+                    context.progress("external_expert_collection_ready", completed_trajectories=0,
+                                     samples=0, total_trajectories=len(plan["trajectories"]))
                     result = _collect_python(plant, expert, plan, context, journal)
                     result["report"]["restored_trajectories"] = journal.restored
                 if result["status"] != "completed":

@@ -219,6 +219,36 @@ print(json.dumps(policy.predict(query['features'],query['previous_action']).toli
         for bad_cfg in [{'q':0,'r':0,'s':0},{'q':1,'r':-1,'s':0},{'q':True,'r':0,'s':0},{'q':1,'r':0,'s':0,'comparison_atol':.1}]:
             with self.assertRaises(ContractError):pg.evaluation_config(bad_cfg)
 
+    def test_research_seed_can_improve_but_cannot_be_fallback_or_unchanged_delivery(self):
+        objective = {'q':1,'r':0,'s':0}
+        def scores(cost):
+            return {'candidate':{'feasible':True,'score':cost},'imitation':{'feasible':True,'score':1}}
+        for kind in ('imitation','random'):
+            selection = {'training_seed':{'release_eligible':False,'initialization':kind},
+                         'candidate_report':{'rollout_domain_checks_passed':True,'optimizer_updates':3,
+                                             'initial_weights_sha256':'a'*64,'selected_weights_sha256':'a'*64}}
+            self.assertIsNone(pg._validation_choice(selection,scores(.5),objective)['choice'])
+            selection['candidate_report']['selected_weights_sha256']='b'*64
+            fixed = pg._validation_choice(selection,scores(.5),objective)
+            self.assertEqual(fixed['choice'],'candidate')
+            self.assertEqual(pg.final_acceptance(fixed,scores(.5),objective)['selected_version'],'candidate')
+            self.assertIsNone(pg.final_acceptance(fixed,scores(1.2),objective)['selected_version'])
+            self.assertIsNone(pg._validation_choice(selection,scores(1.2),objective)['choice'])
+
+    def test_expert_relative_release_quality_is_independent_of_gain_from_weak_seed(self):
+        objective = {'q':1,'r':0,'s':0,'primary_metric':'tracking_rmse','max_tracking_rmse_expert_ratio':1.05,
+                     'max_action_rms_relative_increase':0,'max_increment_rms_relative_increase':0}
+        def score(rmse):
+            row = {'trajectory_id':0,'tracking_rmse':rmse,'action_rms':.2,'increment_rms':.1}
+            return {'feasible':True,'score':rmse,'tracking':{**row,'per_scenario':[row]}}
+        validation = {'imitation':score(.7),'candidate':score(.21),'expert':score(.2)}
+        fixed = pg.validation_choice(validation,objective,baseline_release_eligible=False)
+        self.assertEqual(fixed['choice'],'candidate')
+        weaker = {**validation,'candidate':score(.22)}
+        self.assertIsNone(pg.validation_choice(weaker,objective,baseline_release_eligible=False)['choice'])
+        self.assertIsNone(pg.final_acceptance(fixed,weaker,objective)['selected_version'])
+        self.assertIsNone(pg.validation_choice({**validation,'expert':{'feasible':False}},objective)['choice'])
+
     def test_predeclared_relative_gain_and_regressing_negative_step(self):
         objective={'q':1,'r':0,'s':0,'min_relative_improvement':.02,'max_worst_case_relative_regression':.05}
         def scores(a,b):
