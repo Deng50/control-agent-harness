@@ -33,8 +33,10 @@ export async function createHost(workspace, owner = 'durable-test-session', { co
   const unregister = await ctx.agents.register(agent);
   // Native commands/projections preserve the real user-source receipt seam.
   // Only the unused model-facing tool registry is captured in this job fixture.
+  const toolDefinitions = new Map();
+  const tools = { register: definition => toolDefinitions.set(definition.name, definition), get: name => toolDefinitions.get(name) };
   apply({ jobs: ctx.jobs, subprocess: ctx.subprocess, logger: ctx.logger, on: ctx.on.bind(ctx), provide: ctx.provide.bind(ctx),
-    commands: ctx.commands, sessionProjections: ctx.sessionProjections, tools: { register() {} }, attachments: {}, sandbox,
+    commands: ctx.commands, sessionProjections: ctx.sessionProjections, tools, attachments: {}, sandbox,
     sandboxPolicy: { resolve: policy ?? (() => ({ mode: 'danger-full-access', workspaceRoot: workspace })) },
   }, { codeRoot: project, pythonPath: pythonPath ?? resolve(project, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python'),
     timeoutSeconds: 120, cancellationGraceMs: 5000, maxConcurrentWorkers: 1 });

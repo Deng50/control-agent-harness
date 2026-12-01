@@ -12,6 +12,9 @@ harness-plugin/lib/
 build/
 dist/
 
+# Expanded release tree is reproducible. The ready-to-install Windows ZIP is published.
+/release/control-plugins-*/
+
 # Credentials and machine-local authentication/configuration.
 .env
 .env.*

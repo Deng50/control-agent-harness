@@ -1,0 +1,17 @@
+# Windows x64 CPython 3.10–3.13, standard GIL build. Install with --only-binary=:all:.
+# Keep the algorithm versions aligned with constraints-v2-validated.txt.
+numpy==2.2.6
+scipy==1.15.3
+torch==2.7.1
+openpyxl==3.1.5
+threadpoolctl==3.7.0
+et-xmlfile==2.0.0
+filelock==3.32.3
+fsspec==2026.7.0
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+mpmath==1.3.0
+networkx==3.4.2
+sympy==1.14.0
+typing-extensions==4.16.0
+setuptools==83.0.0 ; python_version >= '3.12'
