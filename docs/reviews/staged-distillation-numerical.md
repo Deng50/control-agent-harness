@@ -4,12 +4,14 @@
 
 ## 复现
 
+Windows 上请为回归产物选用短路径。复测时，深层工作树中的旧导出器曾因临时检查点路径超过 260 字符而失败。下例使用独立的短目录，源码和历史会话可以保留在各自原位。
+
 使用签入代码及其运行依赖，准备两个原始工作区的只读副本。本次使用 Windows x64、Python 3.10.22、PyTorch 2.7.1、NumPy 2.2.6、SciPy 1.15.3。两条链均为 CPU float64，单个数值进程使用一个计算线程。以下 PowerShell 命令从仓库根运行。将 `$archives` 指向包含 `test_11_28_02` 和 `test_11_29_01` 的目录。`$run` 应包含名为 `test-output` 的路径段，并位于归档目录之外。
 
 ```powershell
 $archives = 'E:\archives\workspaces'
-$run = Join-Path $PWD 'test-output\staged-distillation'
-$py = (Get-Command python).Source
+$run = 'D:\ch-run\test-output'
+$py = (Resolve-Path '.venv\Scripts\python.exe').Path
 & $py -B -X utf8 scripts/replay_staged_distillation.py --archives $archives --output $run --case first
 & $py -B -X utf8 scripts/replay_staged_distillation.py --archives $archives --output $run --case second
 & $py -B -X utf8 scripts/summarize_staged_distillation.py --output $run --case first

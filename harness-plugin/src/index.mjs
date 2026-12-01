@@ -192,12 +192,18 @@ export function apply(ctx, config) {
       ...(writer.record.recoveredFrom ? { recoveredFrom: writer.record.recoveredFrom } : {}) };
   }
   async function submit(agentName,args,agent,signal,toolCall) {
-    const replay = Boolean(args.card_id && args.inputs === undefined && args.config === undefined && args.config_file === undefined);
-    const admission = await admit(agentName,args,agent,signal,{deferResources:replay});
-    if (!replay) return startAdmitted(admission,signal,toolCall);
+    const admission = await admit(agentName,args,agent,signal,{deferResources:Boolean(args.card_id)});
     const {request,card} = admission, {workspace} = request;
-    const variant = card.matlab_grant?.authorizing_command?.command_id;
-    const reviewedCard = variant ? [card.card_id,variant] : card.card_id;
+    if (!card?.execution_request) {
+      if (card) admission.grant = await reserveMatlab(request,agent,card);
+      return startAdmitted(admission,signal,toolCall);
+    }
+    const grant = card.matlab_grant?.authorizing_command?.command_id;
+    let reviewedCard = grant ? [card.card_id,grant] : card.card_id;
+    if (request.operation === 'sample_model') {
+      const variant = request.config.sampling_run ?? (request.config.trial ? 'trial' : 'full');
+      reviewedCard = [reviewedCard,variant];
+    }
     const writer = await history.create({workspace,owner:agent.id,agentName,request,
       limits:resourceLimits(card.matlab_scope ? {scope:card.matlab_scope} : null),reviewedCard});
     if (writer.existingAttempt) {
