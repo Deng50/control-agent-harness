@@ -86,7 +86,7 @@ export function WorkspaceRecovery({ recovery }) {
       <p>若仍缺权限，运行以下命令仅补齐这个目录自身的缺失项。</p>
       <pre>{recovery.prepare_command}</pre>
       <p>确认输出的 <code>prepared</code> 为 <code>true</code> 后，在原页面重试。若已进入建模对话，发送“重新检查工作区并继续建模”。</p>
-    </> : <p>请在项目的 workspaces 下选择自己拥有的独立 NTFS 工作目录，在该目录使用已有源码或上传附件。若要继续使用原目录，请联系目录所有者。</p>}
+    </> : <p>请在安装手册指定的工程目录中选择一个由自己拥有的 NTFS 子目录，在该目录使用已有源码或上传附件。若要继续使用原目录，请联系目录所有者。</p>}
   </section>;
 }
 

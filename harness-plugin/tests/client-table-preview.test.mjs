@@ -1,5 +1,5 @@
 /** Actual built client + React DOM flow. Native results are isolated, shaped fixtures. */
-import {clientRequire} from './client-require.mjs';
+import {clientRequire, listTestPresets} from './client-require.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -28,7 +28,7 @@ async function fixture({deferSupport=false}={}){
   vm.runInNewContext(source,{window:{__ModuleLoader__:{load:value=>descriptor=value}},document:dom.window.document,localStorage:dom.window.localStorage,console,structuredClone,AbortController,setTimeout,clearTimeout},{filename:'actual-built-control-client.js'});
   descriptor.factory(clientRequire).apply({slots:{inject:(name,fn)=>{if(name==='main')fn();},register:(spec,component)=>{Panel=component;actions=spec.inject();}},jobs:{state:()=>{}}});
   const root=createRoot(dom.window.document.getElementById('root'));
-  const props={...actions,useJobs:pick=>pick(jobs),watchJobs:()=>()=>{},observeJob:()=>()=>{},review:async()=>({requirements:[]}),
+  const props={...actions,listPresets:listTestPresets,useJobs:pick=>pick(jobs),watchJobs:()=>()=>{},observeJob:()=>()=>{},review:async()=>({requirements:[]}),
     submit:async(sessionId,request)=>{const n=++number,jobId='unit-table-job-'+n,attemptId='unit-table-attempt-'+n;
       requests.push({sessionId,request:structuredClone(request),jobId,attemptId});
       const isSupport=request.config?.preview_rows===5;

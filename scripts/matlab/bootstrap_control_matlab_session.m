@@ -60,6 +60,15 @@ assert(isfile(detailsPath), 'ControlHarness:MissingConnector', ...
     'The connector did not publish in the private directory.');
 clear restoreEnvironment;
 cd(projectRoot);
+% A disposable install probe exits on request, or after ten minutes if its
+% launcher was interrupted. Interactive engineering sessions have no timer.
+finishFile = getenv('CONTROL_MATLAB_VERIFY_FINISH_FILE');
+if ~isempty(finishFile)
+    deadline = tic;
+    watchdog = timer('ExecutionMode','fixedSpacing','Period',2, ...
+        'TimerFcn',@(~,~) finishProbe(finishFile,deadline));
+    start(watchdog);
+end
 marker = struct('schema_version', 1, 'kind', 'control-harness-dedicated-matlab-v1', 'status', 'ready', ...
     'session_id', sessionId, 'pid', feature('getpid'), 'matlab_pid', feature('getpid'), 'project_root', projectRoot, ...
     'private_appdata', privateAppData, 'matlab_release', version('-release'), ...
@@ -77,4 +86,10 @@ clear closeMarker;
 [published, detail] = movefile(tempMarker, markerPath);
 assert(published, 'ControlHarness:MarkerPublishFailed', 'Cannot publish ready marker: %s', detail);
 fprintf('Dedicated control MATLAB ready. PID=%d release=%s\n', marker.pid, marker.matlab_release);
+end
+
+function finishProbe(file, startTime)
+if isfile(file) || toc(startTime) > 600
+    exit;
+end
 end

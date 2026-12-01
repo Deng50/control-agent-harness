@@ -6,9 +6,17 @@ import { resolve } from 'node:path';
 import * as rolePlugin from '../src/role.mjs';
 import { agents, roleIds, rolePrompt } from '../src/roles.mjs';
 import { operationHelp, operations } from '../src/catalog.mjs';
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 
 const upstream = resolve(import.meta.dirname, '../../vendor/deepseek-harness');
 const built = async path => import(pathToFileURL(resolve(upstream, path)));
+
+test('native imitation review accepts a scale per action or the training-standard-deviation selector', () => {
+  const schema = operations.train_external_imitation.configSchema;
+  const errors = action_metric_scale => validateJsonSchemaValue(schema, { network: {}, plan_refs: {}, action_metric_scale });
+  for (const value of [[1], [.3, .4], 'train_std']) assert.deepEqual(errors(value), []);
+  for (const value of ['arbitrary', {}, [true], 1]) assert.ok(errors(value).length);
+});
 
 test('role prompt and tool restrictions are scoped in real native registries', async () => {
   const { Context } = await built('vendor/cordis/lib/index.js');

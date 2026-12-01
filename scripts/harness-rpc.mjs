@@ -57,7 +57,7 @@ export async function prepareSmokeWorkspace(directory) {
   await mkdir(workspace, { recursive: true });
   assert.ok(inside(physicalProject, await realpath(workspace)), 'Project-local workspace resolves outside the project; no permissions changed.');
   const prepareNew = ancestor !== workspace;
-  if (process.platform === 'win32') execFileSync('pwsh.exe', ['-NoProfile', '-File', resolve(project, 'scripts/prepare-workspace.ps1'),
+  if (process.platform === 'win32') execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolve(project, 'scripts/prepare-workspace.ps1'),
     ...(prepareNew ? ['-Prepare'] : []), '-Workspace', workspace], { windowsHide: true });
   return { workspace, projectLocal: true, aclPrepared: process.platform === 'win32' && prepareNew };
 }

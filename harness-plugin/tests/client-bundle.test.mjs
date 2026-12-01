@@ -33,16 +33,23 @@ test('sidebar project entry opens the workbench from the expanded sidebar and co
   assert.deepEqual(selected,['control-engineering','control-engineering']);
 });
 
-function render(role,operation,mode='normal',change={}){
+function render(role,operation,mode='normal',change={},installed=['model','controller','lightweight']){
   const workspace='D:\\explicit-user-project',defaults=operationDefaults(operation),config={...defaults.config,...change},key=workspaceKey(workspace,role);
   let descriptor,Panel,actions;let executions=0;
   const storage=JSON.stringify({version:1,workspace,role,projects:{[key]:{operation,mode,inputs:JSON.stringify(defaults.inputs),config:JSON.stringify(config),sessionId:'',jobId:''}}});
   const context={window:{__ModuleLoader__:{load:value=>descriptor=value}},console,localStorage:{getItem:()=>storage},structuredClone,setTimeout,clearTimeout,AbortController};
   vm.runInNewContext(source,context,{filename:'actual-harness-client-factory.js'});
   const exported=descriptor.factory(clientRequire);exported.apply({slots:{inject:(name,fn)=>{if(name==='main')fn();},register:(spec,component)=>{Panel=component;actions=spec.inject();}},jobs:{state:()=>{}},remote:new Proxy({},{get:()=>{executions++;throw Error('SSR must not execute any Native request');}})});
-  const html=renderToStaticMarkup(React.createElement(Panel,{...actions,useJobs:pick=>pick({rows:{},observed:{}})}));
+  const initialPresets=installed.map(id=>({id:`control-${id}`}));
+  const html=renderToStaticMarkup(React.createElement(Panel,{...actions,initialPresets,useJobs:pick=>pick({rows:{},observed:{}})}));
   assert.equal(executions,0);return html;
 }
+test('standalone role remains selectable with a saved draft from an absent preset',()=>{
+  const html=render('lightweight','inspect_workspace','normal',{},['controller']);
+  assert.match(html,/stage-controller/);
+  assert.doesNotMatch(html,/stage-model|stage-lightweight/);
+  assert.match(render('model','inspect_workspace','normal',{},[]),/启用至少一个/);
+});
 test('actual three-role client renders V2 task selection, material formats and original native-chat entry',()=>{
   const model=render('model','register_material');assert.match(model,/accept="\.py,\.m,\.slx,\.mdl,\.csv,\.xlsx,\.json,\.npz"/);assert.match(model,/项目工作目录/);assert.match(model,/Harness 对话/);
   assert.match(render('controller','synthesize_mpc'),/仅设计模板/);assert.match(render('lightweight','train_external_imitation'),/原对象三版本接受/);

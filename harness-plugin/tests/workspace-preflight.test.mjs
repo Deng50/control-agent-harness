@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { preflightWorkspace } from '../src/workspace-preflight.mjs';
+import { isManagedWorkspace, preflightWorkspace } from '../src/workspace-preflight.mjs';
 import { JobHistory } from '../src/job-history.mjs';
 import { createHost } from './history-host.mjs';
 import { inspectHostSecurity } from '../src/windows-host-security.mjs';
@@ -13,6 +13,41 @@ import { inspectHostSecurity } from '../src/windows-host-security.mjs';
 const project = resolve(import.meta.dirname, '../..');
 const upstream = path => import(pathToFileURL(resolve(project, 'vendor/deepseek-harness', path)));
 const config = { codeRoot:project, pythonPath:join(project, '.venv/Scripts/python.exe') };
+
+test('portable releases share the same restricted managed workspace parent', async () => {
+  const scratch = join(project, 'test-output');
+  await mkdir(scratch, { recursive:true });
+  const home = await mkdtemp(join(scratch, 'workspace-versions-'));
+  try {
+    const parent = join(home, 'control-workspaces');
+    await mkdir(parent);
+    const child = join(parent, 'future-project');
+    for (const version of ['old', 'new']) {
+      const root = join(home, version);
+      await mkdir(join(root, 'delivery'), { recursive:true });
+      assert.ok(isManagedWorkspace(root, join(root, 'workspaces', 'legacy')));
+      await writeFile(join(root, 'delivery/local-paths.json'), JSON.stringify({ workspaceRoot:parent }));
+      assert.ok(isManagedWorkspace(root, child));
+      assert.equal(isManagedWorkspace(root, parent), false);
+      assert.equal(isManagedWorkspace(root, join(parent + '-other', 'project')), false);
+      assert.equal(isManagedWorkspace(root, join(root, 'workspaces', 'legacy')), false);
+      if (process.platform === 'win32') {
+        const scripts = join(root, 'scripts');
+        await mkdir(scripts);
+        for (const name of ['prepare-workspace.ps1', 'windows-paths.ps1']) {
+          await copyFile(join(project, 'scripts', name), join(scripts, name));
+        }
+        const attempt = path => spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+          join(scripts,'prepare-workspace.ps1'), '-Workspace', path, '-PrepareForSession'], {encoding:'utf8',windowsHide:true});
+        // Inside the prefix, the real helper reaches its existing no-creation check. The sibling is rejected earlier.
+        assert.match(attempt(child).stderr, /workspace no longer exists/);
+        assert.match(attempt(join(parent + '-other','project')).stderr, /dedicated child/);
+      }
+    }
+  } finally {
+    await rm(home, { recursive:true, force:true });
+  }
+});
 
 test('unsupported policy fails before subprocess or job admission', async () => {
   const workspace = resolve(project, 'test-output');

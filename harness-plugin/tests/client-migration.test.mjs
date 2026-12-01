@@ -1,5 +1,5 @@
 /** Actual compiled React form; isolated native transport peers, no jobs/provider/Host. */
-import {clientRequire} from './client-require.mjs';
+import {clientRequire, listTestPresets} from './client-require.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -27,7 +27,7 @@ test('only an explicit migration creates a new professional Session, keeps old h
   descriptor.factory(clientRequire).apply(ctx);const root=createRoot(dom.window.document.getElementById('root'));
   const button=text=>{const node=[...dom.window.document.querySelectorAll('button')].find(item=>item.textContent===text);assert.ok(node,'Missing actual migration button '+text);return node;};
   const click=node=>node.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true}));const press=async text=>act(async()=>{click(button(text));await new Promise(done=>setTimeout(done,0));});
-  try{await act(async()=>root.render(React.createElement(Panel,{...actions,useJobs:pick=>pick({rows:{},observed:{}})})));
+  try{await act(async()=>root.render(React.createElement(Panel,{...actions,listPresets:listTestPresets,useJobs:pick=>pick({rows:{},observed:{}})})));
     await press('打开独立会话');assert.equal(created,0);assert.deepEqual(navigation,[]);assert.match(dom.window.document.querySelector('[role="alert"]').textContent,/CONTROL_PROFESSIONAL_SESSION_LOCKED/);
     await press('新建专业会话并保留旧记录');assert.equal(created,1);assert.deepEqual(navigation,[fresh]);const draft=JSON.parse(dom.window.localStorage.getItem(storageKey)).projects[key];
     assert.equal(draft.roleSessionId,fresh);assert.equal(draft.sessionId,fresh);assert.ok(draft.legacySessionIds.includes(old));assert.equal(draft.inputs,'{"dataset":"existing-data"}');assert.equal(draft.operation,'train_supervised');assert.deepEqual(JSON.parse(draft.config),{epochs:13,learning_rate:.004,network:{hidden_dims:[7]}});assert.equal(draft.review,null);assert.equal(draft.jobId,'');assert.equal(draft.attemptId,'');assert.ok(!draft.supportJobs?.length);

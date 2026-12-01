@@ -3,7 +3,7 @@ import { WorkbenchEntry } from './workbench-entry.jsx';
 import { PlantResult, WorkspaceRecheck, WorkspaceGateTail, plantGateDefinition, workspaceRecoveryView } from './plant-chat.jsx';
 import { ChatReviewTool, ChatReviewTail, reviewTurnDefinition } from './confirmation-card.jsx';
 
-export const inject = ['slots', 'layout', 'remote', 'remote.session', 'remote.workspace', 'remote.commands', 'jobs', 'uiWorkspace', 'fileUpload', 'uiConversation', 'sessions'];
+export const inject = ['slots', 'layout', 'remote', 'remote.session', 'remote.workspace', 'remote.commands', 'remote.agentPresets', 'jobs', 'uiWorkspace', 'fileUpload', 'uiConversation', 'sessions'];
 
 const panelId = 'control-engineering';
 const unwrap = result => {
@@ -77,6 +77,9 @@ export function apply(ctx) {
     watchCard: (handle,listener)=>watchCard(sessionId,handle,listener),
   });
   const actions = {
+    async listPresets() {
+      return unwrap(await ctx.remote.agentPresets.list()).presets;
+    },
     async createSession(workspace, title, role, pendingId) {
       if (!['model', 'controller', 'lightweight'].includes(role)) throw new Error('Unknown control role');
       let id=pendingId;

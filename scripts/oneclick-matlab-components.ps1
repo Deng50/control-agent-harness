@@ -58,14 +58,22 @@ function Find-ControlMatlabComponent {
 }
 
 function Get-ControlMatlabAsset {
-    param([string]$Directory, [string]$Filename, [string]$Uri, [string]$Digest)
+    param([string]$Directory, [string]$Filename, [string]$Uri, [string]$Digest,
+          [string]$OfflineCache, [switch]$Offline)
     $dest = Join-Path $Directory $Filename
     if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-ControlFileSha256 $dest) -eq $Digest) { return $dest }
     [void][IO.Directory]::CreateDirectory($Directory)
     $part = Join-Path $Directory ([guid]::NewGuid().ToString() + '.part')
     try {
-        Write-Host "正在下载并核验 MathWorks 组件 $Filename …"
-        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $part -TimeoutSec 180 -ErrorAction Stop
+        $cached = if ($OfflineCache) { Join-Path $OfflineCache $Filename }
+        if ($cached -and [IO.File]::Exists($cached)) {
+            [IO.File]::Copy($cached, $part)
+        } elseif ($Offline) {
+            throw "Offline MATLAB component missing: $Filename (expected SHA-256 $Digest)."
+        } else {
+            Write-Host "正在下载并核验 MathWorks 组件 $Filename …"
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $part -TimeoutSec 180 -ErrorAction Stop
+        }
         if ((Get-ControlFileSha256 $part) -ne $Digest) { throw "$Filename SHA-256 与官方固定版本不符，本次下载已丢弃。" }
         # 仅在完整校验后发布。断网、半包或并发启动均不能让半成品成为可执行文件。
         if ([IO.File]::Exists($dest)) { [IO.File]::Replace($part, $dest, [System.Management.Automation.Language.NullString]::Value) }

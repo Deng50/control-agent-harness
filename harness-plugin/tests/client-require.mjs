@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 
 /** Supply the native module loader's require.asset contract in built-client DOM tests. */
 export const clientRequire = createRequire(new URL('../package.json', import.meta.url));
+export const listTestPresets = async () => ['model', 'controller', 'lightweight'].map(role => ({ id: `control-${role}` }));
 clientRequire.asset = reference => {
   const match = /^plugins\/@control-engineering\/harness-bundle\/assets\/([\w.-]+)$/.exec(reference);
   assert.ok(match, `Unexpected client asset reference: ${reference}`);

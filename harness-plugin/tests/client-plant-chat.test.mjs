@@ -116,7 +116,7 @@ test('permission failure shows the actual workspace and recovery command for its
   for (const text of ['WRITE_OWNER','用户','inspect workspace','prepare only this directory','重新检查工作区并继续建模']) assert.ok(markup().includes(text));
   recovery.can_prepare=false;
   assert.ok(!markup().includes(recovery.prepare_command));
-  assert.ok(markup().includes('选择自己拥有的独立 NTFS 工作目录'));
+  assert.ok(markup().includes('由自己拥有的 NTFS 子目录'));
 });
 
 test('the panel preserves its new session and the Host recovery instructions when attachment preflight fails', async () => {

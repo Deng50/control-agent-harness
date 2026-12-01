@@ -1,5 +1,5 @@
 /** Real React + jsdom unmount boundary; all Native calls are isolated stubs. */
-import {clientRequire} from './client-require.mjs';
+import {clientRequire, listTestPresets} from './client-require.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -28,7 +28,7 @@ async function fixture({deferCreate=false,refuseFirst=false}={}){
     remote:{workspace:{create:async()=>({ok:true,value:{workspace:{workspaceId:'unit-native-workspace'}}})},session:{create:async request=>{assert.equal(request.workspaceId,'unit-native-workspace');assert.equal(request.cwd,undefined);created++;const value={ok:true,value:{sessionId:'unit-created-session-'+created,agentPreset:request.agentPreset}};if(deferCreate)await new Promise(done=>releaseCreate=done);return value;},rename:async()=>({ok:true,value:{}})},commands:{execute:async(sessionId,command)=>{assert.match(command,/^\/control-workspace /);if(refuseFirst){refuseFirst=false;return {ok:true,value:{result:{kind:'error',text:JSON.stringify({code:'WORKSPACE_PREFLIGHT_FAILED',actor:'worker',operation:'replace',path:workspace,os_code:5,detail:'denied',hint:'修复后重试'})}}};}return {ok:true,value:{result:{kind:'success',text:JSON.stringify({sessionId,attached:true})}}};}}},
     uiWorkspace:{openSession:sessionId=>{navigations.push({sessionId,storage:JSON.parse(dom.window.localStorage.getItem(storageKey))});root.unmount();onOpen?.();}}};
   descriptor.factory(clientRequire).apply(ctx);
-  async function mount(){root=createRoot(dom.window.document.getElementById('root'));await act(async()=>root.render(React.createElement(Panel,{...actions,useJobs:pick=>pick({rows:{},observed:{}})})));}
+  async function mount(){root=createRoot(dom.window.document.getElementById('root'));await act(async()=>root.render(React.createElement(Panel,{...actions,listPresets:listTestPresets,useJobs:pick=>pick({rows:{},observed:{}})})));}
   function button(text){const value=[...dom.window.document.querySelectorAll('button')].find(node=>node.textContent===text);assert.ok(value,'Button missing: '+text);return value;}
   function click(node){node.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true}));}
   async function openAndUnmount(){await act(async()=>{const boundary=new Promise(done=>onOpen=done);click(button('打开独立会话'));await boundary;});}

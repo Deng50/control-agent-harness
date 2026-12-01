@@ -30,7 +30,23 @@ const canRecover = record => !record.recoveryBlocked && (record.outcome?.cleanup
 export function ControlIcon({ size = 20 }) { return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 18h18M5 15l4-8 5 5 5-9"/><circle cx="9" cy="7" r="2"/><circle cx="14" cy="12" r="2"/></svg>; }
 
 /** Keeps only form drafts in browser storage; authoritative tasks live in Harness. */
-export function ControlPanel({ createSession, openSession, listDirectory, submit, review, prepareCard, cardStatus, confirmCard, planStatus, status, history, recover, upload, download, downloadVerifiedFile, prompt, watchJobs, observeJob, cancel, useJobs }) {
+export function ControlPanel({ listPresets, initialPresets, ...actions }) {
+  const [presets, setPresets] = useState(initialPresets);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    listPresets().then(rows => { if (active) setPresets(rows); })
+      .catch(failure => { if (active) setError(failure.message); });
+    return () => { active = false; };
+  }, [listPresets]);
+  if (error) return <p role="alert">无法读取 Harness 智能体列表。{error}</p>;
+  if (!presets) return <p>正在读取已启用的工程智能体…</p>;
+  const available = roles.filter(role => presets.some(preset => preset.id === `control-${role.id}` && !preset.broken));
+  if (!available.length) return <p>请安装并启用至少一个工程智能体插件。</p>;
+  return <Workbench {...actions} roles={available}/>;
+}
+
+function Workbench({ roles, createSession, openSession, listDirectory, submit, review, prepareCard, cardStatus, confirmCard, planStatus, status, history, recover, upload, download, downloadVerifiedFile, prompt, watchJobs, observeJob, cancel, useJobs }) {
   const [state, renderState] = useState(load);
   const stateRef=useRef(state),persistenceError=useRef(''),sessionCache=useRef(new Map()),sessionPending=useRef(new Map()),artifactSelection=useRef(new Map()),artifactEpoch=useRef(new Map()),previewEpoch=useRef(new Map()),tableEpoch=useRef(new Map());
   const role = roles.find(item => item.id === state.role) ?? roles[0];
@@ -321,7 +337,7 @@ export function ControlPanel({ createSession, openSession, listDirectory, submit
     <div className="control-workspace">
       <label htmlFor="control-project-workspace">项目工作目录</label>
       <div className="control-path-row">
-        <input id="control-project-workspace" aria-describedby="control-workspace-hint" spellCheck={false} placeholder="D:\projects\control-agent-harness\workspaces\project-01" value={state.workspace} onChange={event => setState(value => ({ ...value, workspace: event.target.value }))}/>
+        <input id="control-project-workspace" aria-describedby="control-workspace-hint" spellCheck={false} placeholder="输入工程目录的完整路径" value={state.workspace} onChange={event => setState(value => ({ ...value, workspace: event.target.value }))}/>
         <button disabled={busy} onClick={() => action(async () => setDirectory(await listDirectory(state.workspace.trim() || undefined)))}>浏览工作目录</button>
       </div>
       <small id="control-workspace-hint">会话与草稿按目录保存，执行前会核验目录权限。</small>
@@ -413,7 +429,7 @@ export function ControlPanel({ createSession, openSession, listDirectory, submit
       {result?.sampling&&<div className="control-handoff"><h3>采样建议已生成，尚未执行源对象</h3><small>{result.scope}</small><button disabled={busy} onClick={()=>editRequest({operation:'sample_model',inputs:pretty({model:result.model}),config:pretty({...operationDefaults('sample_model').config,sampling:result.sampling})})}>采用完整计划为采样草稿</button></div>}
       {result?.stages && <div><h3>流程前置条件：{result.status === 'ready' ? '通过' : '待修正'}</h3><small>{result.validation_scope}</small>{result.stages.map(stage => <p key={stage.id}>{stage.id} → {stage.output_kind} · {stage.status}</p>)}{result.errors?.map((item,index) => <p className="control-error" key={index}>{item.id}: {item.message}</p>)}</div>}
       {result?.workflow_run && <div><h3>流程运行</h3><code>{result.workflow_run}</code><pre className="control-logs">{pretty(result.steps)}</pre></div>}
-      {handoffPlan?.handoff && <HandoffOptions key={key+handoffPlan.artifact_id} plan={handoffPlan} busy={busy} onAdopt={adoptHandoff}/>}
+      {handoffPlan?.handoff && <HandoffOptions key={key+handoffPlan.artifact_id} roles={roles} plan={handoffPlan} busy={busy} onAdopt={adoptHandoff}/>}
       <details><summary>强制中断后的未发布检查点</summary><p>输入日志中记录的 .staging 阶段目录名。仅在操作系统确认原进程已退出、检查点及依赖校验通过后归档。</p><label>未发布阶段 ID<input value={draft.interruptedStage ?? ''} placeholder="corrected_model-12位十六进制ID" onChange={event => patch({ interruptedStage: event.target.value })}/></label><button disabled={busy || !draft.interruptedStage?.trim()} onClick={() => action(() => run({ agent: role.id, operation: 'recover_interrupted_stage', workspace: state.workspace.trim(), inputs: { stage_id: draft.interruptedStage.trim() } }))}>校验并归档检查点</button></details>
       {result?.status === 'archived' && result.checkpoint && <div><h3>检查点已归档</h3><p>已训练 {result.epoch} 轮。归档未启动训练。</p><code>{result.checkpoint}</code><small>SHA-256 {result.checkpoint_sha256}</small><button onClick={() => action(async () => { const operation = {residual_training:'train_residual',expert_imitation:'train_imitation',physical_policy_optimization:'optimize_policy',supervised_training:result.checkpoint_kind==='supervised_model'?'train_supervised':'train_external_imitation',conditional_ode_pinn:'train_pinn',external_physical_policy_optimization:'optimize_external_policy'}[result.algorithm]; if (draft.operation !== operation) throw new Error(`请先选择 ${operation} 并恢复原训练输入与配置，再采用此检查点`); patch({ config: pretty({ ...json(draft.config), resume_checkpoint: result.checkpoint, resume_checkpoint_sha256: result.checkpoint_sha256 }) }); })}>填入当前训练配置</button></div>}
       {result?.artifact_id && <div><h3>阶段产物</h3><code>{result.artifact_id}</code><p>{result.artifact_path}</p><p>状态：{result.status}</p>{result.status === 'verified' && handoffs[result.kind] && <button onClick={() => handoff(result.artifact_id, result.kind)}>交给下一阶段</button>}<button onClick={() => action(() => inspectArtifact(result.artifact_id))}>校验并查看报告</button></div>}
@@ -429,8 +445,9 @@ export function ControlPanel({ createSession, openSession, listDirectory, submit
     </section></div>
   </div>;
 }
-function HandoffOptions({plan,busy,onAdopt}) {
-  const [destination,setDestination]=useState(''), [targetRole,setTargetRole]=useState(plan.handoff.agent);
+function HandoffOptions({roles,plan,busy,onAdopt}) {
+  const [destination,setDestination]=useState(''), [targetRole,setTargetRole]=useState(
+    roles.find(role => role.id === plan.handoff.agent)?.id ?? roles[0].id);
   const [datasetChoices,setDatasetChoices]=useState({});
   const routes=[plan.handoff,...(plan.optional_handoffs??[])], transfer=plan.transfer;
   const methodNames={sampled_affine:'在采样范围内辨识仿射模型',declared_equations:'用采样轨迹核验已登记方程',linearize:'指定工作点局部线性化',
@@ -452,7 +469,9 @@ function HandoffOptions({plan,busy,onAdopt}) {
         {route.candidate_datasets?.length>0&&<label>同源采样数据<select value={selected??''} onChange={event=>setDatasetChoices({...datasetChoices,[index]:event.target.value})}>
           <option value="">请选择采样版本</option>{route.candidate_datasets.map(id=><option key={id} value={id}>{id}</option>)}</select></label>}
         {route.operation&&<><details><summary>输入与建议配置</summary><pre className="control-logs">{pretty({inputs:prepared.inputs,config:route.config_suggestions})}</pre></details>
-          <button disabled={busy||!!route.blocked} onClick={()=>onAdopt(prepared)}>{index===0?'采用配置并切换':`准备${variant??title}草稿`}</button></>}
+          {roles.some(role => role.id === route.agent)
+            ? <button disabled={busy||!!route.blocked} onClick={()=>onAdopt(prepared)}>{index===0?'采用配置并切换':`准备${variant??title}草稿`}</button>
+            : <p>接力需要启用 {roleMetadata.find(role => role.id === route.agent)?.title ?? route.agent} 插件。</p>}</>}
       </div>;
     })}
     {plan.source_versions?.length>0&&<details><summary>来源工作区与已校验版本</summary><p>{transfer?.workspace}</p>

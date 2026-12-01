@@ -1,8 +1,9 @@
 /** Pre-admission checks run before case mutations and native job registration. */
 import { link, lstat, mkdir, open, readFile, realpath, rename, rmdir, unlink } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { authorizeWorkspace } from './job-history.mjs';
 import { inspectHostSecurity, pinDirectoryPath } from './windows-host-security.mjs';
 import { WorkspacePreflightError } from './workspace-policy.mjs';
@@ -15,8 +16,25 @@ function insideDirectory(parent, path) {
   return child !== '' && !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep);
 }
 
+function workspaceParent(codeRoot) {
+  let raw;
+  try {
+    raw = readFileSync(join(codeRoot, 'delivery', 'local-paths.json'), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return join(codeRoot, 'workspaces');
+    throw error;
+  }
+  const { workspaceRoot } = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  if (typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot) ||
+      (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(workspaceRoot)) ||
+      workspaceRoot.split(/[\\/]/).includes('..') || dirname(resolve(workspaceRoot)) === resolve(workspaceRoot)) {
+    throw new Error('Invalid workspaceRoot in delivery/local-paths.json');
+  }
+  return resolve(workspaceRoot);
+}
+
 export function isManagedWorkspace(codeRoot, workspace) {
-  return typeof workspace === 'string' && isAbsolute(workspace) && insideDirectory(join(codeRoot,'workspaces'),workspace);
+  return typeof workspace === 'string' && isAbsolute(workspace) && insideDirectory(workspaceParent(codeRoot),workspace);
 }
 
 export function canPrepareSessionWorkspace(codeRoot, workspace, security) {
@@ -74,7 +92,7 @@ export async function prepareShellWorkspaceGrant(ctx, config, policy, signal) {
 function windowsRecovery(codeRoot, workspace, security) {
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
   const command = '& ' + quote(join(codeRoot, 'scripts', 'prepare-workspace.ps1')) + ' -Workspace ' + quote(workspace);
-  const inside = ['workspaces', 'test-output'].some(folder => insideDirectory(join(codeRoot,folder),workspace));
+  const inside = isManagedWorkspace(codeRoot, workspace) || insideDirectory(join(codeRoot, 'test-output'), workspace);
   const missing = Object.keys(security.right_errors);
   const canPrepare = inside && security.owner_is_current_user && security.filesystem.toUpperCase() === 'NTFS' &&
     missing.every(right => security.right_errors[right] === 5);

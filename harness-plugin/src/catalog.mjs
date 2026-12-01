@@ -354,7 +354,7 @@ operations.import_expert_data=spec('Import existing expert-action recordings wit
 operations.train_external_imitation=spec('Train and export an MLP directly from external expert-action data; no internal MPC design or physical model prerequisite.',
   object({dataset:artifact},['dataset']),object({network:{type:'object',additionalProperties:true,description:'S05 CPU float64 MLP settings: hidden_dims,activation,learning_rate,batch_size,epochs,patience,seed,weight_decay,min_delta,grad_clip,input_dim,output_dim; outer resume only. max_test_nrmse is not an inner setting.'},
     max_test_action_nrmse:{oneOf:[num('Nonnegative per-action deployed NRMSE gate',{minimum:0}),vector]},
-    action_metric_scale:{oneOf:[{const:'train_std'},vector]},resume_checkpoint:path,resume_checkpoint_sha256:str('Optional verified checkpoint SHA256'),plan_refs:{type:'object',additionalProperties:true}},['network','plan_refs']),
+    action_metric_scale:{oneOf:[{type:'string',enum:['train_std']},array(num('Positive action scale, one per declared output'))]},resume_checkpoint:path,resume_checkpoint_sha256:str('Optional verified checkpoint SHA256'),plan_refs:{type:'object',additionalProperties:true}},['network','plan_refs']),
   ['Select a verified external_expert_dataset with causal available features, current expert-action targets and explicit actuator constraints.',
     'Confirm signal semantics and the exact network/training summary. Hidden widths and all actual optimizer settings are user configurable.',
     'Training reuses S05 validation selection and saved final test predictions. Raw predictions and deployed amplitude/rate projected actions are reported separately. A test error gate never selects a checkpoint.',
@@ -480,22 +480,24 @@ operations.evaluate_external_pgac=spec('Validate the one frozen PGAC candidate o
     'MATLAB uses one request-bound local comparison batch with validation selection before test; no per-step MCP or undeclared Engine.'],
   'external_optimized_policy containing selected actual weights, source/selection records and three-version physical comparisons; activation requires actual original-Plant gates');
 
-export function operationHelp({ operation, agent } = {}) {
-  if (agent !== undefined && !Object.hasOwn(agents, agent)) throw new Error(`Unknown control agent: ${agent}`);
+export function operationHelp({ operation, agent } = {}, enabled = Object.keys(agents)) {
+  if (agent !== undefined && !enabled.includes(agent)) throw new Error(`Unknown or disabled control agent: ${agent}`);
+  const available = enabled.map(name => [name, agents[name]]);
+  const admitted = new Set(available.flatMap(([, spec]) => spec.operations));
   if (operation !== undefined) {
-    if (!Object.hasOwn(operations, operation)) throw new Error(`Unknown control operation: ${operation}`);
+    if (!admitted.has(operation)) throw new Error(`Unknown or disabled control operation: ${operation}`);
     const entry = operations[operation], contract=stages[operation];
     const artifactInputs=Object.fromEntries(Object.entries({...contract?.inputs,...contract?.optional})
       .filter(([,type])=>allowedKinds(type).length).map(([key,type])=>[key,{kinds:allowedKinds(type),required:Object.hasOwn(contract.inputs,key)}]));
-    return { operation, artifactInputs, agents: Object.entries(agents).filter(([,spec]) => spec.operations.includes(operation)).map(([name]) => name), ...entry,
+    return { operation, artifactInputs, agents: available.filter(([,spec]) => spec.operations.includes(operation)).map(([name]) => name), ...entry,
       request: { operation, workspace: '<absolute-user-selected-workspace>', inputs: {}, config: {}, ...entry.example },
       sharedSchemas: { scenario, model_spec: { representation: 'discrete_polynomial', interface: { schema_version: 1, name: '<model-name>', time_semantics: 'discrete_state_transition', sample_time: '<positive seconds>', states: '[{name,unit,lower,upper},...]', controls: '[{name,unit,lower,upper},...]', outputs: '[{name,unit,lower,upper},...]', disturbances: '[{name,unit,lower,upper},...]' }, A: '[nx,nx]', B: '[nx,nu]', E: '[nx,nd]', C: '[ny,nx]', terms: '[{state_index,coefficient,powers:[nx+nu+nd nonnegative integer exponents]}]' },
         python_model_spec:{representation:'python_torch_transition | python_torch_derivative',interface:'Same explicit ordered interface; continuous_state_derivative source for derivatives, discrete_state_transition otherwise',entrypoint:'top_level_function(x,u,d,parameters)',parameters:'finite JSON object',output_map:'exactly one C:[ny,nx] or output_entrypoint:top_level_function(x,parameters)',integration:'for derivatives only: {method:euler|rk4,substeps:positive integer,input_hold:zero_order_hold},time_unit:s,derivative_units:[state_unit/s,...]'} },
       confirmation: 'For a protected operation send these inputs and config to control_prepare_review. The Host selects plan_refs from the returned top-level card_id at execution. New independent tasks get a fresh intent; use the same intent_id for edits. Only a user clicking/submitting the reviewed version in the original Session grants authority.',
       jobSemantics: 'The execution tools return jobId/attemptId/workspace. Follow job_output until completion and inspect the result status before handing off. Tool help itself creates no job.' };
   }
-  return { agents: Object.fromEntries(Object.entries(agents).map(([name,spec]) => [name, { preset: spec.preset ?? null, description: spec.description, operations: spec.operations }])),
-    operations: Object.entries(operations).filter(([name]) => !agent || agents[agent].operations.includes(name)).map(([operation,spec]) => ({ operation, summary: spec.summary })),
+  return { agents: Object.fromEntries(available.map(([name,spec]) => [name, { preset: spec.preset ?? null, description: spec.description, operations: spec.operations }])),
+    operations: Object.entries(operations).filter(([name]) => admitted.has(name) && (!agent || agents[agent].operations.includes(name))).map(([operation,spec]) => ({ operation, summary: spec.summary })),
     library: { search: 'control_library_search', read: 'control_library_read', loadSkill: 'skill' },
     usage: 'Call control_help({operation}) for exact required inputs, schemas, prerequisites and an example. Role operations and control_workflow all use the same native Harness jobs.' };
 }

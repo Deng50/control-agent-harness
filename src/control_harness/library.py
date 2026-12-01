@@ -94,6 +94,8 @@ class ControlLibrary:
         # Reuse the source skill's own role instead of assigning authority by scene.
         roles_by_skill = {row["skill"]: row["role"] for row in routes}
         for scene, skill, chapter, code, report, terms in SCENES:
+            if skill not in roles_by_skill:
+                continue  # The role owning this scene is optional in portable installs.
             directory = f"cases/matlab-scenes/{scene}"
             routes.append({
                 "skill": skill, "role": roles_by_skill[skill], "terms": list(terms),

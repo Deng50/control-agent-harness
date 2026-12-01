@@ -47,6 +47,19 @@ try {
     $cached=Get-ControlMatlabAsset $cache 'candidate.bin' 'ok' $digest
     Assert-Test ((Get-FileHash -LiteralPath $cached).Hash -eq $digest) 'damaged cache not repaired'
     $cached=Get-ControlMatlabAsset $cache 'candidate.bin' 'offline' $digest
+    $offline = Join-Path $fixture 'offline'
+    $newCache = Join-Path $fixture 'empty-install-cache'
+    $rejected = $false
+    try { Get-ControlMatlabAsset $newCache 'offline.bin' 'offline' $digest -Offline -OfflineCache $offline }
+    catch { $rejected = $_.Exception.Message -like 'Offline MATLAB component missing:*' }
+    Assert-Test $rejected 'offline install fell back to the network'
+    New-TestFile (Join-Path $offline 'offline.bin')
+    $copied = Get-ControlMatlabAsset $newCache 'offline.bin' 'offline' $digest -Offline -OfflineCache $offline
+    Assert-Test ((Get-ControlFileSha256 $copied) -eq $digest) 'offline install did not copy the pinned asset'
+    $rejected = $false
+    try { Get-ControlMatlabAsset $newCache 'offline.bin' 'offline' ('0' * 64) -Offline -OfflineCache $offline }
+    catch { $rejected = $_.Exception.Message -like '*SHA-256*' }
+    Assert-Test $rejected 'corrupt supplied offline asset was accepted'
     $server=Join-Path $fixture 'explicit server.exe'
     $toolbox=Join-Path $fixture 'explicit connector'
     $toolkit=Join-Path $fixture 'explicit toolkit'

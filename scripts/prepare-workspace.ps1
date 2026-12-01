@@ -21,10 +21,19 @@ if (-not ($Prepare -or $PrepareForSession)) {
 
 # Lock the entire existing path against replacement
 # while checking for reparse points and adjusting the leaf security descriptor.
-$prefixes = @((Join-Path $project 'workspaces'), (Join-Path $project 'test-output'))
-if ($PrepareForSession) { $prefixes = @((Join-Path $project 'workspaces')) }
+$workspaceParent = Join-Path $project 'workspaces'
+$localPaths = Join-Path $project 'delivery\local-paths.json'
+if ([IO.File]::Exists($localPaths)) {
+    $local = Get-Content -Encoding UTF8 -Raw -LiteralPath $localPaths | ConvertFrom-Json
+    $workspaceParent = Get-ControlLocalWorkspacePath $local.workspaceRoot
+    if ($workspaceParent -eq [IO.Path]::GetPathRoot($workspaceParent)) {
+        throw 'Invalid workspaceRoot in delivery/local-paths.json.'
+    }
+}
+$prefixes = @($workspaceParent)
+if (-not $PrepareForSession) { $prefixes += Join-Path $project 'test-output' }
 if (-not ($prefixes | Where-Object { $path.StartsWith(($_ + '\'), [StringComparison]::OrdinalIgnoreCase) })) {
-    throw 'Explicit preparation requires a dedicated child of this project workspaces or test-output directory.'
+    throw "Choose a dedicated child of the managed workspace directory ($workspaceParent). Explicit test preparation also accepts a child of this version's test-output."
 }
 if (-not ('ControlWorkspaceDirectoryPin' -as [type])) {
     Add-Type -TypeDefinition @'

@@ -4,7 +4,8 @@ param(
   [Parameter(Mandatory=$true)][string]$SimulinkToolkitRoot,
   [Parameter(Mandatory=$true)][string]$MatlabMcpToolboxRoot,
   [Parameter(Mandatory=$true)][string]$SessionDirectory,
-  [switch]$ValidateOnly
+  [switch]$ValidateOnly,
+  [switch]$VerificationSession
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'windows-paths.ps1')
@@ -34,14 +35,23 @@ $taskEnvironment = @{
   CONTROL_MATLAB_MCP_EXECUTABLE=[IO.Path]::GetFullPath($MatlabMcpExecutable)
 }
 $taskEnvironment.CONTROL_HARNESS_SESSION_ID = $taskEnvironment.CONTROL_MATLAB_DEDICATED_SESSION_ID
+if ($VerificationSession) {
+  $taskEnvironment.MATLABPATH = $null
+  $taskEnvironment.MATLAB_PREFDIR = Join-Path $sessionRoot 'preferences'
+  $taskEnvironment.CONTROL_MATLAB_VERIFY_FINISH_FILE = Join-Path $sessionRoot 'finish'
+  [void][IO.Directory]::CreateDirectory($taskEnvironment.MATLAB_PREFDIR)
+} else {
+  $taskEnvironment.CONTROL_MATLAB_VERIFY_FINISH_FILE = $null
+}
 $previous = @{}
 foreach ($key in $taskEnvironment.Keys) { $previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process'); [Environment]::SetEnvironmentVariable($key,$taskEnvironment[$key],'Process') }
 try {
   $bootstrapDirectory = (Join-Path $PSScriptRoot 'matlab').Replace("'","''")
   $matlabCommand = "try, addpath('$bootstrapDirectory'); bootstrap_control_matlab_session; catch fault, disp(getReport(fault,'basic','hyperlinks','off')); exit(1); end"
   # Start-Process preserves one quoted MATLAB -r expression; none contains secrets.
-  $arguments = @('-wait','-nosplash','-nodesktop','-logfile',('"'+(Join-Path $sessionRoot 'matlab.log')+'"'),'-r',('"'+$matlabCommand+'"'))
-  $process = Start-Process -FilePath $MatlabExecutable -ArgumentList $arguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
+  $workingDirectory = if ($VerificationSession) { $sessionRoot } else { $projectRoot }
+  $arguments = @('-wait','-nosplash','-nodesktop','-sd',('"'+$workingDirectory+'"'),'-logfile',('"'+(Join-Path $sessionRoot 'matlab.log')+'"'),'-r',('"'+$matlabCommand+'"'))
+  $process = Start-Process -FilePath $MatlabExecutable -ArgumentList $arguments -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
 } finally {
   foreach ($key in $taskEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process') }
 }

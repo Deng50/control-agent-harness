@@ -1,5 +1,5 @@
 /** Exercises the built Web plugin in React/jsdom with a deterministic native transport. */
-import {clientRequire} from './client-require.mjs';
+import {clientRequire, listTestPresets} from './client-require.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -38,7 +38,7 @@ async function fixture({attempt,professionalSession=sessionId,matlab=false}={}) 
   plugin.apply({slots:{inject:(name,fn)=>fn(),register:(spec,component)=>entries.set(spec.name,{spec,component})},
     effect:(fn)=>fn(),uiConversation:{events:{register:value=>{definition=value;return ()=>{};}}},
     jobs:{state:()=>{},watchRows:()=>()=>{},observe:()=>()=>{}},
-    remote:{commands:{execute:async(s,line)=>{
+    remote:{agentPresets:{list:async()=>({ok:true,value:{presets:await listTestPresets()}})},commands:{execute:async(s,line)=>{
       const at=line.indexOf(' '),name=line.slice(1,at),args=JSON.parse(line.slice(at+1));
       calls.push({name,args});
       if(stale || s!==sessionId) return {ok:true,value:{result:{kind:'error',text:'旧版本或其他会话的确认卡不可用'}}};

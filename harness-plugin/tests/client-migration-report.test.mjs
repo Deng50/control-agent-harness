@@ -1,5 +1,5 @@
 /** Actual React race: an old Session report response cannot overwrite a migrated Session. */
-import {clientRequire} from './client-require.mjs';
+import {clientRequire, listTestPresets} from './client-require.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -26,10 +26,10 @@ test('migration releases old report selection and invalidates an older pending i
       throw new Error('Unexpected native fixture request');}}}};
   descriptor.factory(clientRequire).apply(ctx);const root=createRoot(dom.window.document.getElementById('root'));
   const click=node=>node.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true}));
-  try{await act(async()=>{root.render(React.createElement(Panel,{...actions,useJobs:pick=>pick(jobs)}));await new Promise(done=>setTimeout(done,0));});assert.equal(pending,true);
+  try{await act(async()=>{root.render(React.createElement(Panel,{...actions,listPresets:listTestPresets,useJobs:pick=>pick(jobs)}));await new Promise(done=>setTimeout(done,0));});assert.equal(pending,true);
     await act(async()=>{const button=[...dom.window.document.querySelectorAll('button')].find(row=>row.textContent==='新建专业会话并保留旧记录');assert.ok(button);click(button);await new Promise(done=>setTimeout(done,0));});
     jobs.rows[fresh]=[{id:'new-job-B',label:'new report',status:'completed'}];jobs.observed['new-job-B']={text:JSON.stringify({event:'result',result:B})+'\n'};
-    await act(async()=>root.render(React.createElement(Panel,{...actions,useJobs:pick=>pick(jobs)})));
+    await act(async()=>root.render(React.createElement(Panel,{...actions,listPresets:listTestPresets,useJobs:pick=>pick(jobs)})));
     const select=dom.window.document.querySelector('select[aria-label="选择作业"]');await act(async()=>{select.value='new-job-B';select.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
     const selected=()=>dom.window.document.querySelector('[aria-label="所选产物报告"] code')?.textContent;assert.equal(selected(),'new-artifact-B');
     await act(async()=>{releaseOld();await new Promise(done=>setTimeout(done,0));});assert.equal(selected(),'new-artifact-B','An old Session response must remain invalid after migration');

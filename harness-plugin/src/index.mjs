@@ -2,6 +2,7 @@
 import { isAbsolute } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import packageInfo from '../package.json' with { type: 'json' };
 import { WorkerSlots, numericalJob } from './worker.mjs';
 import { JobHistory, authorizeWorkspace, recoveryRequest, persistedJob } from './job-history.mjs';
 import { agents } from './roles.mjs';
@@ -139,10 +140,17 @@ export function apply(ctx, config) {
     if (!card?.matlab_scope) throw new Error('MATLAB_TASK_GRANT_REQUIRED：请为本次操作生成确认卡，核对专用 MATLAB 的范围并点击授权。');
     return matlabGrants.reserve({request,agent,card});
   }
+  const enabledRoles = () => Object.keys(agents).filter(name => ctx.tools.get(`control_${name}`));
+  function enabledRequest(request) {
+    if (!enabledRoles().includes(request?.agent)) {
+      throw new Error(`Control role is not enabled: ${request?.agent}`);
+    }
+    return request;
+  }
   async function admit(agentName,args,agent,signal) {
     signal.throwIfAborted();
     const policy = ctx.sandboxPolicy.resolve({ session: agent.session });
-    const request = await prepareExecution({...args,agent:agentName}, policy, {structured:args.card_id !== undefined});
+    const request = await prepareExecution(enabledRequest({...args,agent:agentName}), policy, {structured:args.card_id !== undefined});
     if (args.next_training !== undefined) throw new Error('next_training belongs to the review card only');
     await ensureProfessionalPreset(ctx, agent);
     const card = args.card_id !== undefined ? await selectCardVersions(request,args.card_id,agent,agentName) : undefined;
@@ -195,7 +203,7 @@ export function apply(ctx, config) {
       try {
         const text = rawInput.trim();
         const args = text.startsWith('{') ? JSON.parse(text) : text ? { operation: text } : {};
-        return { kind: 'success', text: JSON.stringify(operationHelp(args)) };
+        return { kind: 'success', text: JSON.stringify(operationHelp(args, enabledRoles())) };
       } catch (error) { return { kind: 'error', text: error instanceof Error ? error.message : String(error) }; }
     },
   });
@@ -203,7 +211,7 @@ export function apply(ctx, config) {
     definitionId:'@control-engineering/harness-bundle/preflight',name:'control-preflight',
     description:'Inspect selected artifact versions and engineering interfaces before review or execution',
     handler:async ({rawInput,agent})=>{
-      try {const result=await prepareExecution(JSON.parse(rawInput),ctx.sandboxPolicy.resolve({session:agent.session}),{probe:true});
+      try {const result=await prepareExecution(enabledRequest(JSON.parse(rawInput)),ctx.sandboxPolicy.resolve({session:agent.session}),{probe:true});
         return {kind:'success',text:JSON.stringify(result)};}
       catch(error){return {kind:'error',text:error.message};}
     },
@@ -215,7 +223,7 @@ export function apply(ctx, config) {
     handler: async ({rawInput, agent, signal}) => {
       try {
         signal.throwIfAborted();
-        const value = await reviewControlRequest(JSON.parse(rawInput), ctx.sandboxPolicy.resolve({session:agent.session}));
+        const value = await reviewControlRequest(enabledRequest(JSON.parse(rawInput)), ctx.sandboxPolicy.resolve({session:agent.session}));
         signal.throwIfAborted();
         return {kind:'success', text:JSON.stringify(value)};
       } catch (error) { return {kind:'error', text:error instanceof Error ? error.message : String(error)}; }
@@ -227,7 +235,7 @@ export function apply(ctx, config) {
     handler:async ({rawInput,agent,signal}) => {
       try {
         await ensureProfessionalPreset(ctx, agent);
-        const card = await prepareControlCard(JSON.parse(rawInput), ctx.sandboxPolicy.resolve({session:agent.session}), casePlans, agent, signal);
+        const card = await prepareControlCard(enabledRequest(JSON.parse(rawInput)), ctx.sandboxPolicy.resolve({session:agent.session}), casePlans, agent, signal);
         return {kind:'success',text:JSON.stringify(card)};
       } catch (error) {return {kind:'error',text:error.message};}
     },
@@ -348,7 +356,7 @@ export function apply(ctx, config) {
       workspace:{type:'string',required:true},inputs:{type:'object',additionalProperties:true},config:{type:'object',additionalProperties:true},
       config_file:{type:'string',description:'Lightweight only: workspace-root JSON configuration filename, instead of inline config.'}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},
-    execute:(args,{agent})=>prepareExecution(args,ctx.sandboxPolicy.resolve({session:agent.session}),{probe:true}),
+    execute:(args,{agent})=>prepareExecution(enabledRequest(args),ctx.sandboxPolicy.resolve({session:agent.session}),{probe:true}),
   }));
   ctx.tools.register(defineTool({
     name: 'control_help',
@@ -358,7 +366,7 @@ export function apply(ctx, config) {
       agent: { type: 'string', enum: Object.keys(agents), description: 'Optional role filter for the index.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-    execute: args => operationHelp(args),
+    execute: args => operationHelp(args, enabledRoles()),
   }));
   ctx.tools.register(defineTool({
     name:'control_prepare_review',
@@ -377,11 +385,12 @@ export function apply(ctx, config) {
     execute:async (args,{agent,signal}) => {
       if (!agent) throw new Error('Engineering review requires a Harness Session');
       await ensureProfessionalPreset(ctx, agent);
-      return prepareControlCard(args,ctx.sandboxPolicy.resolve({session:agent.session}),casePlans,agent,signal);
+      return prepareControlCard(enabledRequest(args),ctx.sandboxPolicy.resolve({session:agent.session}),casePlans,agent,signal);
     },
   }));
-  for (const [agentName, spec] of Object.entries(agents)) {
-    ctx.tools.register(defineTool({
+  function roleTool(agentName) {
+    const spec = agents[agentName];
+    return defineTool({
       name: `control_${agentName}`,
       description: `${spec.description} First read control_help({operation}) for required inputs, config and prerequisites. Returns a native Harness job id; use job_output/job_list/job_kill to follow or cancel it. Model dimensions/units are validated, and failed acceptance never becomes the active downstream artifact.`,
       parameters: {
@@ -402,8 +411,11 @@ export function apply(ctx, config) {
         return submit(agentName, args, execution.agent, execution.signal,
           { callId: execution.callId, rootCallId: execution.rootCallId });
       },
-    }));
+    });
   }
-  // Preset roles wait for this service so restriction names always exist.
-  ctx.provide('controlEngineering', { operations: Object.keys(operations), matlabRecovery });
+  // Source checkouts keep their original all-in-one bundle. Installed business
+  // bundles own the lifetime of their individual registrations through Cordis.
+  const localTools = packageInfo.controlDelivery?.externalRoles ? ['workflow'] : Object.keys(agents);
+  for (const role of localTools) ctx.tools.register(roleTool(role));
+  ctx.provide('controlEngineering', { operations: Object.keys(operations), matlabRecovery, roleTool });
 }
