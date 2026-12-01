@@ -288,10 +288,14 @@ class _SnapshotRuntime(importlib.abc.MetaPathFinder):
 
 class _Adapter:
     def __init__(self, snapshot_root, spec, *, expected_file_hashes=None):
-        self.spec = validate_adapter_spec(spec)
-        self.interface = ModelInterface.parse(self.spec["interface"])
-        self.store = _CodeStore(snapshot_root, self.spec["source_file"], expected_file_hashes)
+        spec = validate_adapter_spec(spec)
+        self._bind_source(spec, ModelInterface.parse(spec["interface"]),
+                          _CodeStore(snapshot_root, spec["source_file"], expected_file_hashes))
         self.runtime = _SnapshotRuntime(self.store)
+
+    def _bind_source(self, spec, interface, store):
+        self.spec, self.interface, self.store = spec, interface, store
+        self.runtime = None
         self._x = None
         self._failed = False
         self._closed = False
@@ -323,16 +327,27 @@ class _Adapter:
         return (_vector(u, self.interface.nu, "control"),
                 _vector([] if d is None and self.interface.nd == 0 else d, self.interface.nd, "disturbance"))
 
-    def close(self): self.runtime.close(); self._closed = True
+    def close(self):
+        if self.runtime is not None:
+            self.runtime.close()
+            self.runtime = None
+        self._closed = True
     def __enter__(self): return self
     def __exit__(self, *_): self.close()
 
 
 class PythonCallableAdapter(_Adapter):
+    def new_trajectory(self):
+        """Share verified code bytes. reset() creates this trajectory's private module."""
+        other = PythonCallableAdapter.__new__(PythonCallableAdapter)
+        other._bind_source(self.spec, self.interface, self.store)
+        return other
+
     def reset(self, x0):
         if self._closed: raise ContractError("Cannot reset a closed adapter")
         x = _vector(x0, self.interface.nx, "initial state")
-        self.runtime.close()
+        if self.runtime is not None:
+            self.runtime.close()
         self.runtime = _SnapshotRuntime(self.store)
         self._x, self._failed = x, False
         return x.copy()

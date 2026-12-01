@@ -354,19 +354,20 @@ operations.import_expert_data=spec('Import existing expert-action recordings wit
   'external_expert_dataset with DataInterface, declared actuator constraints, new or explicit recording split and source mapping; training is a separate stage');
 
 operations.recommend_imitation_network=spec('Read the frozen feature and action order, training row count and training-only scaling metadata; suggest a compact MLP before training approval.',
-  object({dataset:artifact},['dataset']),object(),
+  object({dataset:artifact},['dataset']),object({purpose:{enum:['standalone','pgac_seed']}}),
   ['Use for architecture advice after expert collection. It fits zero models and does not evaluate held-out labels.'],
   'Dimensions, units, proposed hidden width, activation, parameter count and training-data basis; validation accuracy remains unmeasured.');
 operations.train_external_imitation=spec('Train and export an MLP directly from external expert-action data; no internal MPC design or physical model prerequisite.',
   object({dataset:artifact},['dataset']),object({network:{type:'object',additionalProperties:true,description:'S05 CPU float64 MLP settings: hidden_dims,activation,learning_rate,batch_size,epochs,patience,seed,weight_decay,min_delta,grad_clip,input_dim,output_dim; outer resume only. max_test_nrmse is not an inner setting.'},
+    purpose:{enum:['standalone','pgac_seed'],description:'Default standalone. pgac_seed returns a training-only Actor, keeps test sealed, and defaults to 40 epochs / patience 8. Explicit network budgets take precedence.'},
     max_test_action_nrmse:{oneOf:[num('Nonnegative per-action deployed NRMSE gate',{minimum:0}),vector]},
     action_metric_scale:{oneOf:[{const:'train_std'},vector]},resume_checkpoint:path,resume_checkpoint_sha256:str('Optional verified checkpoint SHA256'),plan_refs:{type:'object',additionalProperties:true}},['network','plan_refs']),
   ['Select a verified external_expert_dataset with causal available features, current expert-action targets and explicit actuator constraints.',
     'Confirm signal semantics and the exact network/training summary. Hidden widths and all actual optimizer settings are user configurable.',
     'Training reuses S05 validation selection and saved final test predictions. Raw predictions and deployed amplitude/rate projected actions are reported separately. A test error gate never selects a checkpoint.',
     'Rate constraints require actual previously applied actions. Independent inference accepts the exact ordered features and cannot invent unavailable state/history.',
-    'This operation ends at imitation. Autonomous original-Plant evaluation and PGAC are distinct requested stages.'],
-  'external_imitation_policy with real network weights, scalers, feature and target order, action constraints, offline report and independently loadable Python bundle; applicable numeric MATLAB inference source is included');
+    'For PGAC initialization choose purpose=pgac_seed. Validation projection and finite actions are required. The standalone test threshold is deferred; strict original-Plant validation and blind evaluation remain required downstream.'],
+  'external_imitation_policy for standalone tasks or an inactive external_pgac_seed with the exact fitted weights for optimization');
 const imitationEvaluationConfig=object({scenarios:array(object({...physicalSchedule,name:str('Condition label'),initial_state:vector,reference:vector,disturbance:vector,
   steps:integer('Number of control updates'),initial_previous_action:vector,split:{type:'string',enum:['validation','test']}},['initial_state','reference','disturbance','steps','initial_previous_action'])),
   benchmark:object({warmup:integer('Untimed warmup calls'),repeats:integer('Timed calls per controller'),batch_size:{const:1},threads:{const:1}}),
@@ -436,6 +437,7 @@ const replayTrainingConfig = object({
   capacity_steps: integer('Maximum student steps retained in whole episodes'),
   refresh_every: integer('Refresh student data every this many epochs'),
   updates_per_epoch: integer('Adam updates per epoch'),
+  max_student_steps: {type:'integer',minimum:0,description:'Optional total online training control-step ceiling across all refreshes, including resumed epochs. Checked before original-Plant rollouts.'},
   student_fraction: num('Fraction of sampled starts from current/recent student episodes',{minimum:0,maximum:1}),
   expert_families: {type:'object',additionalProperties:{type:'string'}},
   family_weights: {type:'object',additionalProperties:{type:'number',exclusiveMinimum:0}},
@@ -481,14 +483,15 @@ operations.optimize_external_policy=spec('Fit an inactive physical-rollout candi
     r:num('Nonnegative action loss weight; tracking_rmse penalizes excess above the paired imitation action budget',{minimum:0}),
     s:num('Nonnegative increment loss weight; tracking_rmse penalizes excess above the paired imitation increment budget',{minimum:0}),
     imitation_weight:num('Nonnegative first-action imitation anchor',{minimum:0}),constraint_weight:num('Nonnegative normalized state/output penalty',{minimum:0}),
-    replay:replayTrainingConfig,domain:rolloutDomain,original_evaluation:originalPgacEvaluationConfig,plan_refs:{type:'object',additionalProperties:true}},['horizon','q','r','s','domain','original_evaluation','plan_refs']),
+    replay:replayTrainingConfig,domain:rolloutDomain,original_evaluation:originalPgacEvaluationConfig,
+    evaluate_after_training:{type:'boolean',description:'Explicitly include the frozen original-Python-Plant evaluation of only this training job’s candidate in the same signed budget. Default false stops at the inactive candidate.'},plan_refs:{type:'object',additionalProperties:true}},['horizon','q','r','s','domain','original_evaluation','plan_refs']),
   ['Choose the exact verified external_imitation_policy or a prepared external_pgac_seed. Both require executable original expert/Plant ancestry, current causal features and a complete declared state observation mapping.',
     'The differentiable_validation must qualify this exact rollout-model version and original Plant. Every x/u/d substep remains inside its reviewed domain.',
     'For online simulation use replay.mode=online and specify training conditions and budgets. Python Plant student steps refresh episode replay. balanced_starts changes sampling alone, expert_segments replays recorded schedules, and omitting replay uses the established expert-row path.',
     'Measure the exact initial Actor at epoch zero before the first update. Only the policy network is trained; normalization, actuator/rate projection and model parameters stay bound.',
     'Freeze the primary metric, actuator budgets, worst-case threshold and validation/test conditions before fitting. Predictor validation selects one checkpoint; original-Plant acceptance is a later stage.',
     'This is restricted differentiable physical rollout optimization with imitation protection, not an implemented learned Critic/PPO/SAC algorithm.'],
-  'Inactive external_pgac_candidate with real Adam/RNG checkpoint, initial/selected raw weights, gradient/domain evidence and standalone bundle; no approval or activation before original-Plant evaluation');
+  'When evaluate_after_training=true return the separate external_optimized_policy verdict and trained_candidate. Otherwise return an inactive external_pgac_candidate with real Adam/RNG checkpoint, initial/selected raw weights, gradient/domain evidence and standalone bundle; no approval or activation before original-Plant evaluation');
 operations.evaluate_external_pgac=spec('Validate the one frozen PGAC candidate on the original Plant, freeze one choice before final testing and retain a feasible baseline when required.',
   object({candidate:artifact},['candidate']),{...originalPgacEvaluationConfig,required:['scenarios','evaluation','plan_refs']},
   ['Supply exactly the original_evaluation_config frozen by the candidate before fitting, including all bound validation/test conditions and objective.',

@@ -1,5 +1,5 @@
 /** Append-only execution history; native Harness jobs remain the live authority. */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { mkdir, readFile, readdir, realpath, stat, writeFile, rename, link, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -73,13 +73,20 @@ export class JobHistory {
     return path;
   }
 
-  async create({ workspace, owner, agentName, request, recoveredFrom = null, recoveryMode = null, limits }) {
-    const attemptId = randomUUID();
+  async create({ workspace, owner, agentName, request, recoveredFrom = null, recoveryMode = null, limits, reviewedCard }) {
+    // An immutable card replay creates at most one durable attempt. Retry and resume have their own records.
+    const digest = reviewedCard && createHash('sha256').update(JSON.stringify([workspace,owner,agentName,request.operation,reviewedCard])).digest('hex');
+    const attemptId = digest ? [digest.slice(0,8),digest.slice(8,12),digest.slice(12,16),digest.slice(16,20),digest.slice(20,32)].join('-') : randomUUID();
     const directory = await this.directory(workspace, attemptId);
     await mkdir(directory, { recursive: true });
     const record = { version: 1, attemptId, owner, agentName, workspace, runtimeId: this.runtimeId, hostPid: process.pid, host: hostname(),
       createdAt: new Date().toISOString(), recoveredFrom, recoveryMode, limits, request: structuredClone(request) };
-    await atomicJson(join(directory, 'request.json'), record, true);
+    try {
+      await atomicJson(join(directory, 'request.json'), record, true);
+    } catch (error) {
+      if (reviewedCard && error.code === 'EEXIST') return {existingAttempt:attemptId};
+      throw error;
+    }
     return this.writer(record, directory);
   }
 

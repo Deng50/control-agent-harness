@@ -21,6 +21,7 @@ from .runtime import OperationContext
 
 
 SPLITS = ("train", "validation", "test")
+PGAC_SEED_FIT_DEFAULTS = {"epochs": 40, "patience": 8}
 EXPERT_ROLES = {"observation", "reference", "disturbance", "previous_action", "expert_action", "diagnostic_memory"}
 MAX_SCALARS = 8_000_000
 MAX_BYTES = 256 * 1024 * 1024
@@ -408,8 +409,8 @@ def import_expert_data(workspace, material_id, config, context=None):
 
 def recommend_imitation_network(workspace, artifact_id, config):
     """Size a compact starting MLP from sealed schema and train-only scaler metadata."""
-    if config:
-        raise ContractError("Architecture recommendation takes a dataset and empty config")
+    if not isinstance(config, dict) or set(config) - {"purpose"} or config.get("purpose", "standalone") not in ("standalone", "pgac_seed"):
+        raise ContractError("Architecture recommendation accepts only purpose=standalone or pgac_seed")
     root, metadata = workspace.resolve(artifact_id, kind="external_expert_dataset")
     interface = DataInterface.parse(metadata["interface"])
     dataset, scaler = read_json(root / "dataset.json"), read_json(root / "scaler.json")
@@ -423,11 +424,15 @@ def recommend_imitation_network(workspace, artifact_id, config):
     # count; the row budget is a rough size bound, not an independent sample count.
     width = max(4, min(32, 2 * (varying + ny), (rows - ny) // (nx + ny + 1)))
     parameter_count = width * (nx + ny + 1) + ny
-    return {"operation": "recommend_imitation_network", "dataset_id": artifact_id,
+    network = {"input_dim": nx, "output_dim": ny, "hidden_dims": [width], "activation": "tanh"}
+    purpose = config.get("purpose", "standalone")
+    if purpose == "pgac_seed":
+        network.update(PGAC_SEED_FIT_DEFAULTS)
+    return {"operation": "recommend_imitation_network", "dataset_id": artifact_id, "purpose": purpose,
             "basis": "train_only_scaler_and_signal_contract", "training_rows": rows,
             "training_constant_feature_indices": constants,
             "feature_order": dataset["feature_order"], "target_order": dataset["target_order"],
-            "proposed_network": {"input_dim": nx, "output_dim": ny, "hidden_dims": [width], "activation": "tanh"},
+            "proposed_network": network, "config_suggestions": {"purpose": purpose, "network": network},
             "parameter_count": parameter_count, "dense_weight_multiplications": width * (nx + ny),
             "tanh_evaluations": width, "fits_performed": 0, "requires_training_confirmation": True,
             "interpretation": "Rows within a trajectory are correlated. Parameter and row counts describe size, not generalization risk. Accuracy and inference latency are unmeasured."}

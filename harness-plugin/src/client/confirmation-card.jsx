@@ -8,6 +8,10 @@ const fieldNames = { interface: '接口', signals: '信号', features: '输入�
   trajectories: '轨迹数', control_steps: '专家控制步数',
   controls: '控制量', outputs: '输出', disturbances: '扰动', name: '名称', unit: '单位', task: '学习目标',
   sample_time: '采样周期', timestep: '步长', worksheet: '工作表', split: '数据划分', scaler: '数据缩放',
+  evaluate_after_training: '训练后按已冻结工况验收本次唯一候选', original_evaluation: '原对象验收工况、指标与门限',
+  purpose: '模仿策略用途', student_control_steps: '预计学生控制拍数', student_plant_substeps: '预计学生对象子步数',
+  refreshes: '经验池刷新次数', optimizer_updates: '优化器更新数', additional_expert_training_labels: '新增专家训练标签',
+  max_student_steps: '整次在线训练学生拍数上限',
   hidden_dims: '隐藏层宽度', learning_rate: '学习率', batch_size: '批量大小', epochs: '目标轮次', seed: '随机种子',
   input_dim: '输入宽度', output_dim: '输出宽度', offset: '时间偏移', column: '数据列', window: '历史窗口',
   train: '训练集', validation: '验证集', test: '测试集', mode: '方式', source: '来源', operation: '操作',
@@ -28,7 +32,7 @@ function Fields({ value }) {
 }
 
 /** Both surfaces display the Host snapshot. Neither a tool output nor a browser draft can confirm a plan. */
-export function ConfirmationCard({ card, disabled, onConfirm, onRefresh, inChat=false, recovery=false }) {
+export function ConfirmationCard({ card, disabled, onConfirm, onRefresh, onContinue, inChat=false, recovery=false }) {
   const rows = card.requirements;
   const signed = rows.length > 0 && rows.every(row => card.statuses?.[row.scope]?.confirmation_state === 'confirmed');
   const complete = signed && (!card.matlab_scope || ['active','running'].includes(card.matlab_grant?.state));
@@ -59,10 +63,11 @@ export function ConfirmationCard({ card, disabled, onConfirm, onRefresh, inChat=
       <details><summary>程序、材料、批函数与授权状态</summary><Fields value={card.matlab_scope}/><Fields value={card.matlab_grant}/></details>
     </section>}
     {rows.length > 0 && <div className="control-row">
-      <button type="button" disabled={disabled || complete} onClick={onConfirm}>{complete ? '以上摘要已确认' : card.matlab_scope ? (signed ? '重新授权本次 MATLAB 操作' : '确认摘要并授权本次 MATLAB 操作') : '确认以上摘要'}</button>
+      <button type="button" disabled={disabled || complete} onClick={onConfirm}>{complete ? '以上摘要已确认' : card.matlab_scope ? (signed ? '重新授权本次 MATLAB 操作' : '确认摘要并授权本次 MATLAB 操作') : inChat ? '确认并继续执行' : '确认以上摘要'}</button>
+      {inChat && complete && !card.continuation_queued && <button type="button" disabled={disabled} onClick={onContinue}>继续已签署阶段</button>}
       {onRefresh && <button type="button" disabled={disabled} onClick={onRefresh}>读取原生确认状态</button>}
     </div>}
-    {complete && <p>{card.matlab_grant?.state==='running'?'本批正在执行，请查看原生作业记录。':inChat?'已确认。在对话中发送“继续”，即可按此方案执行。':recovery?'已确认。请选择重试或续接原任务。':'已确认。点击“执行阶段”提交当前操作。'}</p>}
+    {complete && <p>{card.matlab_grant?.state==='running'?'本批正在执行，请查看原生作业记录。':inChat?(card.continuation_queued?'已签署，续跑请求已提交给本会话。':'已签署，可继续当前阶段。'):recovery?'已确认。请选择重试或续接原任务。':'已确认。点击“执行阶段”提交当前操作。'}</p>}
   </section>;
 }
 
@@ -75,7 +80,7 @@ export function recordedCard(content) {
   return null;
 }
 
-function ChatCard({ handle, loadCard, confirmCard, watchCard }) {
+function ChatCard({ handle, loadCard, confirmCard, continueCard, watchCard }) {
   const [card, setCard] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const version = useRef(0), submitting = useRef(false);
   async function readOrConfirm(confirm) {
@@ -84,7 +89,7 @@ function ChatCard({ handle, loadCard, confirmCard, watchCard }) {
     if (confirm) submitting.current = true;
     setBusy(true); setError('');
     try {
-      const result = await (confirm ? confirmCard : loadCard)(handle);
+      const result = await (confirm === 'continue' ? continueCard : confirm ? confirmCard : loadCard)(handle);
       if (generation !== version.current) return;
       if (result.card_id !== handle.card_id || !Array.isArray(result.requirements)) throw new Error('收到的确认卡与当前版本不匹配');
       setCard(result);
@@ -100,18 +105,18 @@ function ChatCard({ handle, loadCard, confirmCard, watchCard }) {
     });
     setCard(null); void readOrConfirm(false);
     return () => { stop(); version.current++; submitting.current = false; };
-  }, [handle.workspace, handle.card_id, loadCard, confirmCard, watchCard]);
+  }, [handle.workspace, handle.card_id, loadCard, confirmCard, continueCard, watchCard]);
   return <div className="control-chat-review">
-    {card ? <ConfirmationCard card={card} inChat disabled={busy} onRefresh={()=>readOrConfirm(false)} onConfirm={()=>readOrConfirm(true)}/> :
+    {card ? <ConfirmationCard card={card} inChat disabled={busy} onRefresh={()=>readOrConfirm(false)} onConfirm={()=>readOrConfirm(true)} onContinue={()=>readOrConfirm('continue')}/> :
       <p>{error || '正在读取当前会话的工程确认卡…'}{error && <button type="button" onClick={()=>readOrConfirm(false)}>重新读取</button>}</p>}
   </div>;
 }
 
-export function ChatReviewTool({ phase, block, loadCard, confirmCard, watchCard }) {
+export function ChatReviewTool({ phase, block, loadCard, confirmCard, continueCard, watchCard }) {
   if (phase !== 'result') return <p>正在生成工程确认卡…</p>;
   if (block.isError) return <p role="alert">{block.content?.filter(item=>item.type==='text').map(item=>item.text).join('\n') || '生成确认卡失败'}</p>;
   const handle = recordedCard(block.content);
-  return handle ? <ChatCard key={handle.card_id} handle={handle} loadCard={loadCard} confirmCard={confirmCard} watchCard={watchCard}/> : <p>本次审阅没有可确认的版本。</p>;
+  return handle ? <ChatCard key={handle.card_id} handle={handle} loadCard={loadCard} confirmCard={confirmCard} continueCard={continueCard} watchCard={watchCard}/> : <p>本次审阅没有可确认的版本。</p>;
 }
 
 // Turn tails remain visible when Harness folds the completed Turn's tool calls.
@@ -134,8 +139,8 @@ export const reviewTurnDefinition = {
   },
 };
 
-export function ChatReviewTail({turn, useReviewCards, loadCard, confirmCard, watchCard}) {
+export function ChatReviewTail({turn, useReviewCards, loadCard, confirmCard, continueCard, watchCard}) {
   const handles = useReviewCards(String(turn.turn));
   const unique = new Map((handles??[]).map(handle=>[handle.card_id,handle]));
-  return Array.from(unique.values(), handle=><ChatCard key={handle.card_id} handle={handle} loadCard={loadCard} confirmCard={confirmCard} watchCard={watchCard}/>);
+  return Array.from(unique.values(), handle=><ChatCard key={handle.card_id} handle={handle} loadCard={loadCard} confirmCard={confirmCard} continueCard={continueCard} watchCard={watchCard}/>);
 }

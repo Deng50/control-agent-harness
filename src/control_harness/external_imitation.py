@@ -15,10 +15,10 @@ import zipfile
 
 import numpy as np
 
-from .artifacts import atomic_json, confined, read_json
+from .artifacts import atomic_json, confined, file_hash, read_json
 from .checkpoints import checkpoint_fields, current_checkpoint
 from .contracts import ContractError, canonical_hash
-from .external_expert_data import read_external_expert_dataset, validate_expert_interface, _actions
+from .external_expert_data import PGAC_SEED_FIT_DEFAULTS, read_external_expert_dataset, validate_expert_interface, _actions
 from .runtime import OperationContext
 from .supervised import _read_data, _resolved, train_supervised
 
@@ -36,10 +36,15 @@ def _vector(value, width, label, *, positive):
 
 
 def _config(config, interface, train_targets):
-    allowed = {"network", "max_test_action_nrmse", "action_metric_scale", "resume_checkpoint", "resume_checkpoint_sha256", "plan_refs"}
+    allowed = {"purpose", "network", "max_test_action_nrmse", "action_metric_scale", "resume_checkpoint", "resume_checkpoint_sha256", "plan_refs"}
     if not isinstance(config, dict) or set(config) - allowed or not isinstance(config.get("network"), dict):
         raise ContractError("External imitation requires config.network and supported outer metric/resume fields")
     network = dict(config["network"])
+    purpose = config.get("purpose", "standalone")
+    if purpose not in ("standalone", "pgac_seed"):
+        raise ContractError("Imitation purpose must be standalone or pgac_seed")
+    if purpose == "pgac_seed":
+        network = {**PGAC_SEED_FIT_DEFAULTS, **network}
     if set(network) & {"resume_checkpoint", "resume_checkpoint_sha256", "plan_refs", "max_test_nrmse"}:
         raise ContractError("Place resume/plan_refs/action accuracy gate at the outer config, not inside network")
     for key in ("resume_checkpoint", "resume_checkpoint_sha256"):
@@ -187,37 +192,64 @@ def train_external_imitation(workspace, external_expert_dataset_id, config, cont
         checked_constraints = _actions(checked, interface, {"action_constraints": constraints}, dataset["source"], mapping, order)
         previous = checked.get("actual_previous_u")
         prepared_id, reused = _prepare(workspace, external_expert_dataset_id, arrays, interface, dataset, scaler, split, source_meta, constraints, physical)
-        supervised_id = train_supervised(workspace, prepared_id, network, context, activate=False)
+        seed_only = config.get("purpose") == "pgac_seed"
+        supervised_id = train_supervised(workspace, prepared_id, network, context, activate=False, defer_test=seed_only)
         nn_root, nn_meta = workspace.resolve(supervised_id, kind="supervised_model", allow_rejected=True)
         nn_report = read_json(nn_root / "report.json")
         context.emit({"event": "progress", "stage": "external_imitation", "supervised_model": supervised_id,
             **checkpoint_fields(current_checkpoint(nn_root), "published")})
         context.check()
         if nn_meta["validation"]["status"] != "verified": raise ContractError("Internal supervised training did not produce a verified model")
-        test_rows = np.flatnonzero(masks["test"]); shape = (len(test_rows), interface.output_dim)
-        prediction = _load_members(nn_root / "test_predictions.npz", {"prediction": shape, "truth": shape, "row_index": (len(test_rows),)},
-                                   nn_meta["files"]["test_predictions.npz"])
-        if not np.array_equal(prediction["row_index"], test_rows) or not np.array_equal(prediction["truth"], arrays["y"][test_rows]):
-            raise ContractError("S05 final predictions do not address the exact source test rows")
-        raw = prediction["prediction"]; test_previous = None if previous is None else previous[test_rows]
-        with workspace.stage("external_imitation_policy", interface, [external_expert_dataset_id, prepared_id, supervised_id], config, compatible_parents=False) as stage:
+        partition = "validation" if seed_only else "test"
+        rows = np.flatnonzero(masks[partition])
+        shape = (len(rows), interface.output_dim)
+        filename = f"{partition}_predictions.npz"
+        prediction = _load_members(nn_root / filename, {"prediction": shape, "truth": shape, "row_index": (len(rows),)},
+                                   nn_meta["files"][filename])
+        if not np.array_equal(prediction["row_index"], rows) or not np.array_equal(prediction["truth"], arrays["y"][rows]):
+            raise ContractError(f"S05 predictions do not address the exact source {partition} rows")
+        raw = prediction["prediction"]
+        prior_actions = None if previous is None else previous[rows]
+        kind = "external_pgac_seed" if seed_only else "external_imitation_policy"
+        with workspace.stage(kind, interface, [external_expert_dataset_id, prepared_id, supervised_id], config, compatible_parents=False) as stage:
             manifest = export_external_policy(stage.root / "bundle", nn_root, interface.to_dict(), constraints, physical,
                 provenance={"external_expert_dataset": external_expert_dataset_id, "supervised_dataset": prepared_id,
                     "supervised_model": supervised_id, "source_metadata_hash": canonical_hash(source_meta),
                     "source_mapping": dataset["source_mapping"], "deployment_scope": dataset["deployment_scope"], "source": source_meta.get("source", {})})
             policy = load_external_policy(stage.root / "bundle")
-            projected = np.asarray(policy.project_actions(raw, test_previous), dtype=np.float64)
+            projected = np.asarray(policy.project_actions(raw, prior_actions), dtype=np.float64)
             if projected.shape != raw.shape or not np.isfinite(projected).all(): raise FloatingPointError("Deployment action projection is non-finite or has the wrong shape")
             raw_metrics = _metrics(raw, prediction["truth"], scale, order["target_order"])
             projected_metrics = _metrics(projected, prediction["truth"], scale, order["target_order"])
-            raw_safety, projected_safety = _safety(raw, test_previous, checked_constraints), _safety(projected, test_previous, checked_constraints)
+            raw_safety, projected_safety = _safety(raw, prior_actions, checked_constraints), _safety(projected, prior_actions, checked_constraints)
             safe = projected_safety["amplitude_violation_count"] == 0 and projected_safety["rate_violation_count"] in (None, 0)
+            if seed_only:
+                if not safe:
+                    raise ContractError("PGAC initial Actor violates the declared actuator projection on validation")
+                weight_hash = file_hash(stage.root / "bundle/model.pt")
+                if weight_hash != nn_meta["files"]["bundle/model.pt"]:
+                    raise ContractError("PGAC initial Actor must contain the exact fitted imitation weights")
+                source = {"initialization": "imitation", "release_eligible": False, "dataset_id": external_expert_dataset_id,
+                          "supervised_model": supervised_id, "source_weight_sha256": weight_hash, "actor_weight_sha256": weight_hash}
+                atomic_json(stage.root / "policy.json", {"schema_version": 1, "representation": kind, "bundle": "bundle",
+                            "external_expert_dataset": external_expert_dataset_id, "training_seed": source})
+                atomic_json(stage.root / "report.json", {"training_seed": source, "scope": "training_only",
+                            "supervised_model": supervised_id, "selection": "validation_only", "test_evaluations": 0,
+                            "acceptance_metric": "finite_projected_validation_actions_within_actuator_limits",
+                            "standalone_test_threshold_deferred": None if threshold is None else threshold.tolist(),
+                            "validation": {"raw": raw_metrics, "projected": projected_metrics, "projected_safety": projected_safety},
+                            "normalization": normalization, "trained_epochs": nn_report["trained_epochs"],
+                            "optimizer_updates": nn_report["optimizer_updates"], "closed_loop": "required_at_pgac_epoch_zero",
+                            "confirmation_sources": context.case_confirmation_sources})
+                context.check()
+                return stage.publish({"status": "verified", "scope": "training_only", "release_eligible": False},
+                                     preprocessing=scaler, source=source, activate=False)
             accuracy_passed = threshold is None or bool(np.all(np.asarray(projected_metrics["nrmse"]) <= threshold))
             passed = safe and accuracy_passed
             changed = np.abs(projected - raw) > 1e-12
             np.savez_compressed(stage.root / "test_predictions.npz", raw_action=raw, projected_action=projected,
-                expert_action=prediction["truth"], source_row=test_rows,
-                **({"actual_previous_u": test_previous} if test_previous is not None else {}))
+                expert_action=prediction["truth"], source_row=rows,
+                **({"actual_previous_u": prior_actions} if prior_actions is not None else {}))
             descriptor = {"schema_version": 1, "representation": "external_supervised_policy", "bundle": "bundle",
                 "external_expert_dataset": external_expert_dataset_id, "supervised_dataset": prepared_id, "supervised_model": supervised_id,
                 "interface": interface.to_dict(), "source_mapping": dataset["source_mapping"], "closed_loop": "not_run"}

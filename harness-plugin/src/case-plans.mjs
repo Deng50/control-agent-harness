@@ -275,6 +275,7 @@ export class CasePlanAuthority {
       changes.signals.push({path:'交付停止点',before:stopAfter(previous.plan_refs),after:stopAfter(plan_refs)});
     }
     const snapshot = {workspace,session_id:agent.id,role,intent_id,operation:request.operation,plan_refs,requirements:reviewed,
+      execution_request:{inputs:request.inputs ?? {},config:request.config ?? {}},
       ...(matlabScope ? {matlab_scope:matlabScope} : {})};
     const card_id = cardPrefix(intent_id) + sha256(JSON.stringify(snapshot)).slice(0,48);
     const directory = await this.cardDirectory(workspace,agent,true);

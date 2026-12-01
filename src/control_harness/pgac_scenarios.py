@@ -44,7 +44,8 @@ def normalize_schedule(row, interface, expert):
         shape = (row['steps'], len(variables))
         if values.shape != shape:
             raise ContractError(f'{name} needs one vector per decision: expected shape {shape}, got {values.shape}')
-        if values.dtype.kind not in 'fiu' or not np.isfinite(values).all():
+        if (values.dtype.kind not in 'fiu' or not np.isfinite(values).all() or
+                any(isinstance(v, (bool, np.bool_)) for v in np.asarray(row[name], dtype=object).flat)):
             raise ContractError(name + ' must contain finite numeric vectors')
         if not np.array_equal(values[0], row[key]):
             raise ContractError(f'{name}[0] = {values[0].tolist()} must equal {key} = {row[key]}')
@@ -59,6 +60,7 @@ def normalize_schedule(row, interface, expert):
         seed = row.get('noise_seed')
         if (std.dtype.kind not in 'fiu' or std.shape != (len(expert['observations']),)
                 or not np.isfinite(std).all() or np.any(std < 0)
+                or any(isinstance(v, (bool, np.bool_)) for v in row['observation_noise_std'])
                 or type(seed) is not int or not 0 <= seed < 2**32):
             raise ContractError('Observation noise requires nonnegative standard deviations in observation order and an explicit uint32 noise_seed')
         result.update(observation_noise_std=std.astype(float).tolist(), noise_seed=seed)

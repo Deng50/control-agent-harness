@@ -312,6 +312,14 @@ def create(p): return Plant()
         actual = torch.load(resumed / 'latest.pt', weights_only=True)
         self.assert_nested_equal(actual, expected)
 
+    def test_total_student_budget_checked_before_first_rollout(self):
+        c = self.config_for_replay()
+        c['replay']['max_student_steps'] = 0
+        events = []
+        with self.assertRaisesRegex(ContractError, 'requires .* student control steps'):
+            self.train(c, OperationContext(emit=events.append))
+        self.assertFalse(any(e.get('stage') == 'pgac_student_episode_committed' for e in events))
+
     def test_reject_heldout_alias_and_accept_expert_only_companion_mode(self):
         c = self.config_for_replay()
         held = copy.deepcopy(c['original_evaluation']['scenarios'][0])

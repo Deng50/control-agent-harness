@@ -116,6 +116,31 @@ class ExternalImitationTests(unittest.TestCase):
         self.assertEqual(result["parameter_count"], (4 + 1) * net["hidden_dims"][0] + (net["hidden_dims"][0] + 1) * 2)
         self.assertEqual([v["signal"] for v in result["target_order"]], ["action_a", "action_b"])
 
+    def test_seed_only_uses_validation_and_keeps_test_and_fallback_closed(self):
+        from control_harness.external_expert_data import recommend_imitation_network
+        from control_harness.external_policy_evaluation import _selection
+        source = self.dataset(saturated_test=True)
+        recommendation = recommend_imitation_network(self.ws, source, {"purpose": "pgac_seed"})
+        self.assertEqual(recommendation["config_suggestions"]["network"]["epochs"], 40)
+        config = {**self.config, "purpose": "pgac_seed", "max_test_action_nrmse": 0}
+        seed_id = train_external_imitation(self.ws, source, config)
+        root, meta = self.ws.resolve(seed_id, kind="external_pgac_seed")
+        report = read_json(root / "report.json")
+        model, _ = self.ws.resolve(report["supervised_model"], kind="supervised_model")
+        self.assertEqual(meta["files"]["bundle/model.pt"], file_hash(model / "bundle/model.pt"))
+        self.assertFalse(report["training_seed"]["release_eligible"])
+        self.assertEqual(report["standalone_test_threshold_deferred"], [0., 0.])
+        self.assertEqual(report["test_evaluations"], 0)
+        self.assertEqual(read_json(model / "report.json")["test_evaluations"], 0)
+        self.assertFalse((model / "test_predictions.npz").exists())
+        self.assertTrue((model / "validation_predictions.npz").exists())
+        self.assertGreater(report["validation"]["projected"]["nrmse"][0], 0.)
+        self.assertEqual(report["validation"]["projected_safety"]["rate_violation_count"], 0)
+        self.assertNotIn("external_imitation_policy", self.ws.manifest["active"])
+        self.assertEqual(_selection(self.ws, seed_id, pgac_seed=True)["training_seed"], meta["source"])
+        with self.assertRaises(ContractError):
+            _selection(self.ws, seed_id)
+
     def test_real_configurable_mlp_with_arbitrary_data_interface_and_saved_test_predictions(self):
         source = self.dataset(); artifact, root, meta, report = self.train(source)
         from control_harness.external_policy import load_external_policy

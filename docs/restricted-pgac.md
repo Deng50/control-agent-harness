@@ -59,6 +59,10 @@ Python 在本地运行原对象。MATLAB 使用一个原生请求绑定的本地
 
 ## 学生在线采集与片段回放
 
+仅需模仿权重初始化 PGAC 时，在 `train_external_imitation` 的配置中指定 `"purpose": "pgac_seed"`。网络结构和显式训练预算照常生效，省略预算时使用 40 轮上限、8 轮早停耐心。产物为 `external_pgac_seed`，记录验证动作误差、幅值和增量检查以及实际权重哈希。该模式在模仿阶段对测试分区执行零次预测。阈值 `max_test_action_nrmse` 会原样记录为暂缓评价的独立模仿指标。PGAC 的第零轮在原对象上评估这组权重，最终验收只允许通过冻结门限的候选发布。
+
+原对象为 Python 时，`optimize_external_policy` 可显式设置 `"evaluate_after_training": true`。确认卡涵盖完整的冻结工况、评分门限和本次训练的唯一候选。完成后可分别查看 `trained_candidate` 训练产物和最终验收产物。省略此选项时在候选处停止。MATLAB 原对象验收使用独立的批任务授权。
+
 拿到原对象、专家、实际模仿包及可微模型资格后，可在 `optimize_external_policy` 的 `config.replay` 中选择 `online`。它在可执行 Python 原对象上用当前学生重新采集训练回合，利用冻结的可微模型从经验池起点重新展开策略。不传 replay 时沿用原专家起点模式。`expert_segments` 可以在同一组训练示范上检验片段采样产生的影响。
 
 | 训练选项 | 工程含义 |
@@ -66,6 +70,7 @@ Python 在本地运行原对象。MATLAB 使用一个原生请求绑定的本地
 | `mode` | `online` 刷新学生经验，`expert_segments` 使用专家片段。 |
 | `mode=balanced_starts` | 只改变专家起点在工况族与阶段间的配比，保留旧版固定外生量与预测时域，供单因素消融。 |
 | `capacity_steps`、`refresh_every` | 学生池的控制步数容量、采集刷新周期。 |
+| `max_student_steps` | 在线训练累计学生控制拍数上限。系统按实际去重工况的拍数乘刷新次数，在首次仿真前核对并写入预算记录。中断续跑按整个目标轮数核算。 |
 | `student_fraction`、`updates_per_epoch` | 学生片段占比、每轮更新预算。 |
 | `scenarios` | 每项给出名称、族、初态、上一实际动作、步数、参考和扰动。可使用控制步时序 `reference_sequence` 和 `disturbance_sequence`，用 `observation_noise_std` 和 `noise_seed` 指定传感器噪声。 |
 | `family_weights`、`expert_families` | 训练族的相对权重，以及专家训练轨迹 ID 到工况族的映射。 |

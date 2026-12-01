@@ -212,8 +212,8 @@ def _evaluate(network, features, truth, scale, location, metric_scale, output_or
 
 
 def train_supervised(workspace: Workspace, dataset_id: str, config: dict,
-                     context: OperationContext | None = None, *, activate: bool = True) -> str:
-    """Train only on train, select only on validation, evaluate test once at end."""
+                     context: OperationContext | None = None, *, activate: bool = True, defer_test: bool = False) -> str:
+    """Fit on train and select on validation. A composed research seed keeps test sealed."""
     # Internal composition only; request JSON has no activation override.
     # A candidate NN must not invalidate an accepted physical wrapper before
     # that wrapper's own prediction checks finish.
@@ -224,6 +224,8 @@ def train_supervised(workspace: Workspace, dataset_id: str, config: dict,
     context = context or OperationContext()
     arrays, masks, scaler, dataset, data_meta, interface, population_std, metric_scale = _read_data(workspace, dataset_id)
     resolved, network_config, parameter_count = _resolved(config, interface)
+    if defer_test and (activate or resolved["max_test_nrmse"] is not None):
+        raise ContractError("A deferred-test fit is an inactive training intermediate without a test accuracy gate")
     # Parameter count does not bound hidden activations: a narrow input/output
     # may still feed a wide hidden layer with a very large batch.  Bound every
     # actual train/validation/final-evaluation chunk before network/tensor setup.
@@ -300,12 +302,13 @@ def train_supervised(workspace: Workspace, dataset_id: str, config: dict,
         if not isinstance(target_order, list) or len(target_order) != interface.output_dim:
             raise ContractError("Dataset target_order must contain every declared output")
         reports, predictions = {}, {}
-        for part in ("train", "validation", "test"):
+        for part in (("train", "validation") if defer_test else ("train", "validation", "test")):
             context.check()
             reports[part], predictions[part] = _evaluate(network, X[masks[part]], arrays["y"][masks[part]],
                 np.asarray(scaler["y"]["scale"]), np.asarray(scaler["y"]["location"]), metric_scale, target_order, resolved["batch_size"])
-        np.savez_compressed(stage.root / "test_predictions.npz", prediction=predictions["test"], truth=arrays["y"][masks["test"]],
-                            row_index=np.flatnonzero(masks["test"]))
+        final_part = "validation" if defer_test else "test"
+        np.savez_compressed(stage.root / f"{final_part}_predictions.npz", prediction=predictions[final_part],
+                            truth=arrays["y"][masks[final_part]], row_index=np.flatnonzero(masks[final_part]))
         limits = resolved["max_test_nrmse"]
         passed = limits is None or bool(np.all(np.asarray(reports["test"]["nrmse"]) <= np.asarray(limits)))
         acceptance = "not_requested" if limits is None else ("passed" if passed else "failed")
@@ -324,7 +327,7 @@ def train_supervised(workspace: Workspace, dataset_id: str, config: dict,
                 "scope": "one training job; not a limit on the overall engineering task"},
             "stopping_reason": "patience" if wait >= resolved["patience"] else "target_total_epochs",
             "selection": "validation_scaled_target_mse_with_declared_min_delta", "test_used_for_training_or_selection": False,
-            "test_evaluations": 1, "normalization": {"source": "training_partition_only", "ddof": 0,
+            "test_evaluations": 0 if defer_test else 1, "normalization": {"source": "training_partition_only", "ddof": 0,
                 "y_population_std": population_std.tolist(), "nrmse_scale": metric_scale.tolist(),
                 "zero_std_fallback": 1., "zero_std_outputs": np.flatnonzero(population_std == 0).tolist()},
             **reports, "acceptance": acceptance, "max_test_nrmse": limits, "data_provenance": provenance,
@@ -337,6 +340,6 @@ def train_supervised(workspace: Workspace, dataset_id: str, config: dict,
              "resumed_from_epoch", "stopping_reason", "test_used_for_training_or_selection", "test_evaluations", "acceptance")})
         context.check()
         return stage.publish({"status": "verified" if passed else "rejected", "checks": ["data_interface", "train_only_scaler",
-            "finite_training", "validation_only_selection", "final_test_once", "independent_inference_exports"],
-            "acceptance": acceptance, "test": reports["test"]}, preprocessing=scaler,
+            "finite_training", "validation_only_selection", "test_deferred" if defer_test else "final_test_once", "independent_inference_exports"],
+            "acceptance": acceptance, "test": reports.get("test")}, preprocessing=scaler,
             source={"algorithm": "supervised_training", **provenance, "confirmation_sources": context.case_confirmation_sources}, activate=passed and activate)

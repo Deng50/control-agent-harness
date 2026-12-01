@@ -80,6 +80,23 @@ class PublicRestrictedPgacOperations(unittest.TestCase):
     def candidate(self):
         self.approve(self.request);return run_operation(self.request,self.context)
 
+    def test_single_signed_stop_point_binds_fresh_candidate_and_original_verdict(self):
+        self.approve(self.request)
+        self.request['config']['evaluate_after_training'] = True
+        with self.assertRaises(PendingPlanConfirmation):
+            run_operation(self.request, self.context)
+        self.approve(self.request)
+        result = run_operation(self.request, self.context)
+        self.assertEqual(result['kind'], 'external_optimized_policy')
+        report = read_json(Path(result['artifact_path']) / 'report.json')
+        self.assertEqual(report['candidate'], result['trained_candidate'])
+        candidate_root, metadata = self.ws.resolve(result['trained_candidate'], kind='external_pgac_candidate')
+        self.assertEqual(metadata['activation'], 'none')
+        candidate = read_json(candidate_root / 'report.json')
+        self.assertEqual(report['original_evaluation_config'], candidate['original_evaluation_config'])
+        self.assertEqual(report['confirmation_sources'], candidate['confirmation_sources'])
+        self.assertFalse(report['test_used_for_checkpoint_or_hyperparameter_selection'])
+
     def test_public_actual_pgac_dispatch_records_fixture_scopes_and_exact_original_handoff(self):
         requirements=confirmation_requirements(self.ws,self.request)
         self.assertEqual([row['scope'] for row in requirements],['signals','training'])

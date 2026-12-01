@@ -258,6 +258,14 @@ def sample_model(workspace: Workspace, model_id: str, config: dict, context: Ope
     plan = prefix_plan(full_plan, trial) if trial is not None else full_plan
     if trial is None and len(plan["trajectories"]) < 5:
         raise ContractError("Full sampled datasets require at least five independent trajectories; use an explicit trial for a short check")
+    from .collection_feasibility import check_initial_outputs, reject_overlapping_splits
+    if spec:
+        check_initial_outputs(interface, spec.get("C"), plan["trajectories"])
+    if trial is None:
+        split = trajectory_split(np.array([row["trajectory_id"] for row in plan["trajectories"]]), plan["seed"])
+        membership = {tid: name for name, ids in split.items() for tid in ids}
+        reject_overlapping_splits((membership[row["trajectory_id"]], row["x0"], np.column_stack((row["u"], row["d"])),
+                                   row["trajectory_id"]) for row in plan["trajectories"])
     if spec and spec["backend"] in MATLAB_BACKENDS:
         adapter = _matlab_phase(workspace, request, context, spec, source_root, plan, metadata, material_meta)
         if isinstance(adapter, dict):
@@ -276,7 +284,8 @@ def sample_model(workspace: Workspace, model_id: str, config: dict, context: Ope
                 from .trajectory_journal import TrajectoryJournal
                 # MATLAB 批结果使用原生交换签名；本地逐步对象可在每次独立 reset 边界保存。
                 journal = None if spec and spec["backend"] in MATLAB_BACKENDS else TrajectoryJournal(stage, context, plan, interface.sample_time)
-                arrays, report = collect(adapter, plan, context, journal)
+                backend = "validated_matlab_batch_replay" if spec and spec["backend"] in MATLAB_BACKENDS else "live_adapter"
+                arrays, report = collect(adapter, plan, context, journal, probe_backend=backend)
                 if journal:
                     report["restored_trajectories"] = journal.restored
             except (SamplingStopped, SamplingCancelled) as error:

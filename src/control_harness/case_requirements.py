@@ -293,6 +293,33 @@ def _mlp_settings(config, interface) -> dict:
             "learning_rate", "batch_size", "patience", "seed", "weight_decay", "min_delta", "grad_clip", "max_test_nrmse")}
 
 
+def review_pgac_training(workspace, policy_id, config):
+    """Resolve the fixed original-evaluation and online replay budgets using artifact data only."""
+    from .artifacts import read_json
+    from .external_policy_evaluation import _selection
+    from .external_pgac_evaluation import normalize_original_evaluation
+    from .pgac_replay import case_from_plan, normalize_replay, prepare_online_cases, planned_replay_budget
+    from .restricted_pgac import _integer
+    follow = config.get("evaluate_after_training", False)
+    if type(follow) is not bool:
+        raise ContractError("evaluate_after_training requires an explicit boolean")
+    selected = _selection(workspace, policy_id, pgac_seed=True)
+    if not selected["applicable"]:
+        raise ContractError(selected["reason"])
+    if follow and selected["expert"]["backend"] == "matlab_function":
+        raise ContractError("MATLAB original-Plant evaluation requires its dedicated native task grant; review the evaluation after training")
+    original = normalize_original_evaluation(selected, config.get("original_evaluation"))
+    if "replay" in config:
+        replay = normalize_replay(config["replay"])
+        if replay["mode"] == "online":
+            plan = read_json(selected["dataset_root"] / "collection-plan.json")
+            defaults = [case_from_plan(row) for row in plan["trajectories"] if row["split"] == "train"]
+            cases = prepare_online_cases(selected, original, plan, replay.get("scenarios", defaults), replay)
+            epochs = _integer(config.get("epochs", 40), "epochs")
+            planned_replay_budget(replay, cases, epochs, plan["plant_substeps"])
+    return original
+
+
 def validate_review_settings(requirements: list[dict], workspace) -> dict:
     """在写入版本前复用实际执行器的静态检查。此处不执行上传的模型或求解控制器。"""
     from .contracts import DataInterface
@@ -302,6 +329,15 @@ def validate_review_settings(requirements: list[dict], workspace) -> dict:
         payload = item.get("reviewPayload")
         if not isinstance(payload, dict):
             raise ContractError("Review payload must be a JSON object")
+        if payload.get("operation") == "optimize_external_policy" and item["scope"] == "training":
+            store = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+            review_pgac_training(store, item["reviewBindings"]["policy"]["id"], payload["summary"])
+        if payload.get("operation") == "validate_differentiable_model" and item["scope"] == "signals":
+            from .differentiable_validation import prepare_recorded_validation
+            bindings = item["reviewBindings"]
+            store = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+            prepare_recorded_validation(store, bindings["evaluation_model"]["id"], bindings["model"]["id"],
+                                        payload["summary"]["validation_config"], bindings["dataset"]["id"])
         if payload.get("operation") == "collect_external_expert" and item["scope"] == "sampling":
             from .external_expert import _expert_selection, _plant_selection, prepare_collection
             bindings = item.get("reviewBindings", {})

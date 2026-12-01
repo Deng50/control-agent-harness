@@ -71,9 +71,30 @@ export function apply(ctx) {
     for(const listener of listeners??[])listener(result);
     return result;
   };
+  // The native queue deduplicates this identity in queued and already logged messages.
+  async function continueCard(sessionId,card) {
+    if (!card.requirements?.length || card.requirements.some(row=>card.statuses?.[row.scope]?.confirmation_state!=='confirmed'))
+      throw new Error('此版本尚未完成签署');
+    if (card.matlab_scope && !['active','running'].includes(card.matlab_grant?.state))
+      throw new Error('当前 MATLAB 执行授权已失效，请重新核对授权范围');
+    const grantEvent = card.matlab_grant?.authorizing_command?.command_id;
+    const requestId = 'control-review-' + card.card_id + (grantEvent ? '-' + grantEvent : '');
+    const text = '请继续执行已经签署的工程阶段，遵守本次审阅的停止点。如已派发，请读取原作业。' +
+      JSON.stringify({operation:card.operation,workspace:card.workspace,card_id:card.card_id}) +
+      (card.execution_request ? ' 请只传上述三个字段，使用宿主保存的完整请求。' : ' 请使用与这张历史卡一致的原始请求。');
+    unwrap(await ctx.remote.session.prompt({sessionId,requestId,mode:'queue',content:[{type:'text',text}]}));
+    return {...card,continuation_queued:true};
+  }
   const chatReviewActions = sessionId => ({
     loadCard: handle => cardStatus(sessionId,handle),
-    confirmCard: handle => confirmCard(sessionId,handle),
+    confirmCard: async handle => {
+      const card = await execute(sessionId,'control-confirm',handle);
+      if (card.card_id!==handle.card_id) throw new Error('收到的确认卡与当前版本不匹配');
+      const result=await continueCard(sessionId,card);
+      for (const listener of cardListeners.get(JSON.stringify([sessionId,handle.workspace,handle.card_id]))??[]) listener(result);
+      return result;
+    },
+    continueCard: async handle => continueCard(sessionId,await cardStatus(sessionId,handle)),
     watchCard: (handle,listener)=>watchCard(sessionId,handle,listener),
   });
   const actions = {

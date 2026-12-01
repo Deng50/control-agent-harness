@@ -121,6 +121,7 @@ def run_operation(request: dict, context: OperationContext | None = None) -> dic
                 return run_workflow(workspace, frozen["inputs"], frozen["config"], context)
         return (plan_workflow(workspace, inputs, config) if operation == "plan_workflow"
                 else run_workflow(workspace, inputs, config, context))
+    trained_candidate = None
     with workspace.lock(operation):
         if tabular_stage or operation in {"convert_plant_predictor", "verify_design_delivery"}:
             # Dataset/父材料的精确版本在取得本作业锁后重算，避免排队期间发生的换版被漏掉。
@@ -145,11 +146,27 @@ def run_operation(request: dict, context: OperationContext | None = None) -> dic
                 artifact_id = evaluate_external_pgac(workspace, inputs["candidate"], config, context, request)
             if isinstance(artifact_id, dict):
                 return artifact_id
+        elif operation == "optimize_external_policy" and "evaluate_after_training" in config:
+            from .case_requirements import confirmation_requirements, review_pgac_training
+            from .external_pgac_evaluation import evaluate_external_pgac
+            # Recheck the complete signed budget under the same lock protecting both publications.
+            context.require_case_confirmation(request, confirmation_requirements(workspace, request, context=context))
+            frozen = review_pgac_training(workspace, inputs["policy"], config)
+            training_config = {k: v for k, v in config.items() if k != "evaluate_after_training"}
+            artifact_id = execute_stage(workspace, operation, inputs, training_config, context)
+            if config["evaluate_after_training"]:
+                trained_candidate = artifact_id
+                context.progress("pgac_candidate_published", artifact_id=trained_candidate,
+                                 next_stage="evaluate_external_pgac")
+                context.check()
+                # No second caller-supplied candidate, conditions or thresholds enter this path.
+                artifact_id = evaluate_external_pgac(workspace, trained_candidate, frozen, context)
         else:
             artifact_id = execute_stage(workspace, operation, inputs, config, context)
     row = workspace.manifest["artifacts"][artifact_id]
     return {"artifact_id": artifact_id, "kind": row["kind"], "status": row["status"], "workspace": str(workspace.path),
-            "artifact_path": str(workspace.path / row["path"]), "delivery": artifact_delivery(workspace, artifact_id)}
+            "artifact_path": str(workspace.path / row["path"]), "delivery": artifact_delivery(workspace, artifact_id),
+            **({"trained_candidate": trained_candidate} if trained_candidate is not None else {})}
 
 
 def execute_stage(workspace: Workspace, operation: str, inputs: dict, config: dict, context: OperationContext) -> str:

@@ -294,6 +294,26 @@ class SamplingProfilesTests(unittest.TestCase):
         self.assertEqual(failure.report["status"], "failed")
         self.assertFalse(failure.report["invalid_transition_in_arrays"])
         self.assertGreater(failure.report["failure"]["attempted"]["next_x"][0], 10)
+        self.assertTrue(failure.report["failure"]["during_prefix"])
+        self.assertEqual(failure.report["feasibility_probe"]["valid_prefix_rows"], 1)
+        violation = failure.report["failure"]["observed_bound_violation"]
+        self.assertEqual(violation["signal"], "x0")
+        self.assertAlmostEqual(violation["excess"], violation["value"] - 10.)
+
+    def test_all_affine_prefixes_checked_before_first_adapter_step(self):
+        from control_harness.modeling import DeclarativeDynamics
+        adapter = LinearAdapter()
+        adapter.model = DeclarativeDynamics({"interface": interface(), "representation": "discrete_polynomial",
+            "A": [[2., 0.], [0., 1.]], "B": [[0.], [0.]], "E": [[0.], [0.]], "C": [[1., 0.]]})
+        plan = self.plan(trajectory_count=2, trajectories=[{"x0": [.1, 0.]}, {"x0": [4., 0.]}])
+        with self.assertRaises(SamplingStopped) as failure:
+            collect(adapter, plan)
+        self.assertEqual(adapter.calls["reset"], 0)
+        self.assertEqual(adapter.calls["step"], 0)
+        report = failure.exception.report
+        self.assertEqual(report["static_prefix_check"]["checked_trajectories"], 1)
+        self.assertEqual(report["failure"]["observed_bound_violation"]["value"], 16.)
+        self.assertEqual(report["failure"]["phase"], "affine_prefix_preflight")
 
     def test_runtime_mixed_constraint_uses_next_state_with_held_command(self):
         adapter = LinearAdapter()

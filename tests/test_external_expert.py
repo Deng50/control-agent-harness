@@ -5,6 +5,7 @@ import copy
 import base64
 import os
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,10 +74,10 @@ class ExternalExpertTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name); self.ws = Workspace(self.root / "workspace")
 
-    def register(self, source=EXPERT, spec=None, plant_gain=.2):
+    def register(self, source=EXPERT, spec=None, plant_gain=.2, expert_dependencies=()):
         context = OperationContext(); spec = copy.deepcopy(spec or declaration())
         source_path = self.root / "expert.py"; source_path.write_text(source, encoding="utf-8")
-        material = register_material(self.ws, str(source_path), {}, context)
+        material = register_material(self.ws, str(source_path), {"dependencies": list(expert_dependencies)}, context)
         expert = register_expert(self.ws, material, {"adapter": spec}, context)
         nu = len(spec["interface"]["controls"])
         plant_path = self.root / "plant.py"
@@ -124,6 +125,12 @@ class ExternalExpertTests(unittest.TestCase):
         self.assertFalse(any(row["kind"] in {"controller", "controller_design", "nominal_model"} for row in self.ws.manifest["artifacts"].values()))
         diagnostics = read_json(root / "diagnostics.json")
         self.assertEqual(report["expert"]["source_invocations_this_adapter"], 3 * len(diagnostics))
+        probe = report["feasibility_probe"]
+        self.assertEqual(probe["mode"], "all_trajectories_before_remainders")
+        self.assertTrue(probe["all_prefixes_checked_before_remainders"])
+        self.assertEqual((probe["completed_prefixes"], probe["valid_prefix_rows"], probe["additional_control_steps"]),
+                         (6, 18, 0))
+        self.assertEqual(report["steady_target_check"]["status"], "unknown")
         with np.load(root / "expert.npz", allow_pickle=False) as arrays:
             row = 0
             for trajectory, scenario in enumerate(configuration()["scenarios"]):
@@ -149,6 +156,68 @@ class ExternalExpertTests(unittest.TestCase):
         np.testing.assert_allclose(read_json(root / "scaler.json")["X"]["location"], expected_mean, rtol=0, atol=1e-14)
         self.assertEqual(report["expert"]["resets"], 6)
 
+    def test_late_condition_fails_in_first_sweep_before_most_expert_calls(self):
+        source = EXPERT.replace("    error=float(r[0]-obs[0])",
+                                "    if r[0] > .29: return (np.zeros(1),memory,'last_condition_failed')\n"
+                                "    error=float(r[0]-obs[0])")
+        expert, plant, _, _ = self.register(source)
+        config = configuration()
+        for condition in config["scenarios"]:
+            condition["steps"] = 40
+        before = {name for name in sys.modules if name.startswith("_control_numpy_")}
+        with self.assertRaises(ExpertCollectionStopped) as stopped:
+            self.collect(expert, plant, config)
+        report = stopped.exception.report
+        self.assertEqual(report["failure"]["trajectory_id"], 5)
+        self.assertEqual(report["failure"]["expert_status"], "last_condition_failed")
+        self.assertEqual(report["valid_rows"], 5 * 3)
+        self.assertEqual(report["expert_source_invocations_this_attempt"], 5 * 3 * 3 + 1)
+        self.assertFalse(report["feasibility_probe"]["all_prefixes_checked_before_remainders"])
+        self.assertEqual([row["completed_steps"] for row in report["trajectories"]], [3, 3, 3, 3, 3, 0])
+        self.assertEqual({name for name in sys.modules if name.startswith("_control_numpy_")}, before)
+
+    def test_paused_trajectories_retain_distinct_plant_and_expert_modules(self):
+        from control_harness.expert_adapter import ExternalExpertAdapter
+        from control_harness.model_adapters import PythonCallableAdapter
+        helper = self.root / "helper.py"
+        helper.write_text("visited = []\n", encoding="utf-8")
+        source = EXPERT.replace("    error=float(r[0]-obs[0])",
+                                "    from . import helper\n    helper.visited.append(memory['calls'])\n"
+                                "    error=float(r[0]-obs[0])")
+        expert, plant, _, _ = self.register(source, expert_dependencies=[str(helper)])
+        config = configuration()
+        for k, row in enumerate(config["scenarios"]):
+            row.update(observation_noise_std=[.01], noise_seed=k + 19)
+        calls, steps = [], []
+        original_act, original_step = ExternalExpertAdapter.act, PythonCallableAdapter.step
+        def observed_act(actor, *args):
+            calls.append((actor.runtime.namespace, actor.memory["calls"]))
+            self.assertEqual(actor.function.__module__, actor.runtime.module.__name__)
+            result = original_act(actor, *args)
+            private_helper = sys.modules[actor.runtime.namespace + ".helper"]
+            self.assertEqual(private_helper.visited, [k for k in range(actor.memory["calls"]) for _ in range(2)])
+            return result
+        def observed_step(actor, *args):
+            steps.append(actor.runtime.namespace)
+            return original_step(actor, *args)
+        with patch.object(ExternalExpertAdapter, "act", observed_act), patch.object(PythonCallableAdapter, "step", observed_step):
+            first, _, report = self.collect(expert, plant, config)
+        expert_names = list(dict.fromkeys(name for name, _ in calls))
+        plant_names = list(dict.fromkeys(steps))
+        self.assertEqual((len(plant_names), len(expert_names)), (6, 6))
+        self.assertTrue(set(plant_names).isdisjoint(expert_names))
+        self.assertFalse(any(name in sys.modules for name in [*expert_names, *plant_names, *(s + ".helper" for s in expert_names)]))
+        self.assertEqual(calls, [(name, k) for name in expert_names for k in range(3)] + [(name, 3) for name in expert_names])
+        self.assertEqual(steps, [name for name in plant_names for _ in range(6)] + [name for name in plant_names for _ in range(2)])
+        self.assertEqual(report["feasibility_probe"]["additional_control_steps"], 0)
+        with patch("control_harness.external_expert._MAX_LIVE_CALLABLE_PAIRS", 2):
+            sequential, _, fallback = self.collect(expert, plant, config)
+        self.assertEqual(fallback["feasibility_probe"]["schedule_reason"], "live_callable_pair_limit")
+        with np.load(first / "expert.npz") as actual, np.load(sequential / "expert.npz") as expected:
+            for key in actual.files:
+                np.testing.assert_array_equal(actual[key], expected[key])
+        self.assertEqual(read_json(first / "diagnostics.json"), read_json(sequential / "diagnostics.json"))
+
     def test_resume_restores_expert_memory_diagnostics_and_matches_full_collection(self):
         expert, plant, _, _ = self.register()
         baseline, _, _ = self.collect(expert, plant)
@@ -167,6 +236,29 @@ class ExternalExpertTests(unittest.TestCase):
         with np.load(baseline / "expert.npz") as before, np.load(resumed / "expert.npz") as after:
             for key in before.files:
                 np.testing.assert_array_equal(after[key], before[key])
+
+    def test_student_policy_evaluation_needs_no_expert_source_counters(self):
+        from unittest.mock import Mock
+        from control_harness.external_expert import _collect_python, _plant_selection
+        from control_harness.external_policy_evaluation import _PolicyAdapter
+        from control_harness.model_adapters import load_python_adapter
+        _, plant_id, _, spec = self.register()
+        interface, plant_spec, root, _, material = _plant_selection(self.ws, plant_id)
+        plan = build_expert_collection_plan(interface, spec, configuration())
+        model = Mock(spec=["predict"])
+        model.predict.return_value = np.array([0.])
+        actor = _PolicyAdapter(model, spec, [("observation", 0)])
+        with load_python_adapter(root, plant_spec, expected_file_hashes=material["files"]) as plant:
+            result = _collect_python(plant, actor, plan, OperationContext())
+            self.assertEqual(result["report"]["expert"], actor.describe())
+            self.assertEqual(result["report"]["valid_rows"], 24)
+            model.predict.return_value = np.array([3.])
+            with self.assertRaises(ExpertCollectionStopped) as stopped:
+                _collect_python(plant, actor, plan, OperationContext())
+            report = stopped.exception.report
+            self.assertEqual(report["failure"]["operation_phase"], "expert_action")
+            self.assertEqual(report["failure"]["observed_bound_violations"][0]["value"], 3.)
+            self.assertNotIn("expert_source_invocations_this_attempt", report)
 
     def test_registration_is_static_and_source_hashes_are_checked_before_execution(self):
         expert, _, material, _ = self.register(EXPERT + "\nraise RuntimeError('must not run during registration')\n")
@@ -245,6 +337,61 @@ class ExternalExpertTests(unittest.TestCase):
         config["scenarios"][1] = {**config["scenarios"][0],"name":"different label","steps":9,"split":"test"}
         with self.assertRaisesRegex(ContractError,"Duplicate physical"):
             build_expert_collection_plan(physical(),spec,config)
+
+    def test_heldout_truncated_or_noisy_duplicate_refused_before_source_calls(self):
+        expert, plant, _, _ = self.register()
+        config = configuration()
+        first = config["scenarios"][0]
+        first.update(reference_sequence=[first["reference"], [0.3], [0.3], [0.4]])
+        config["scenarios"][-1] = {**first, "split": "test", "name": "short noisy test",
+                                   "observation_noise_std": [.02], "noise_seed": 34, "steps": 2,
+                                   "reference_sequence": first["reference_sequence"][:2]}
+        with patch("control_harness.external_expert.load_external_expert", side_effect=AssertionError("executed")), \
+                self.assertRaisesRegex(ContractError, "Duplicate physical trajectory prefix.*short noisy test"):
+            self.collect(expert, plant, config)
+
+    def test_unreachable_steady_reference_does_not_reject_valid_finite_tracking_run(self):
+        from control_harness.modeling import register_model
+        expert, _, _, spec = self.register()
+        # x remains at zero for every allowed action. The reference lies within
+        # the output channel limits and tracking error is allowed in the run.
+        model = register_model(self.ws, {"interface": spec["interface"], "representation": "discrete_polynomial",
+                                        "A": [[0.]], "B": [[0.]], "E": [[0.]], "C": [[1.]]},
+                               {"kind": "user_nominal"})
+        config = configuration()
+        config["scenarios"][0]["reference"] = [0.]
+        second = config["scenarios"][1]
+        second["reference_sequence"] = [second["reference"], [0.1], [0.2], [0.1]]
+        _, _, report = self.collect(expert, model, config)
+        statuses = [c["equilibrium"] for c in report["steady_target_check"]["conditions"]]
+        self.assertEqual(statuses, ["feasible", "time_varying", "infeasible", "infeasible", "infeasible", "infeasible"])
+        self.assertEqual(report["valid_rows"], 24)
+
+    def test_continuous_equilibrium_uses_derivative_and_forecast_uses_integrated_step_map(self):
+        from control_harness.collection_feasibility import affine_equations, steady_targets
+        from control_harness.modeling import DeclarativeDynamics
+        raw = physical() | {"time_semantics": "continuous_state_derivative"}
+        plan = {"trajectories": [{"trajectory_id": 0, "steps": 3, "reference": [1.5], "disturbance": [0.]}]}
+        for method in ("euler", "zoh"):
+            with self.subTest(method=method):
+                # x'=u has any state as an equilibrium with u=0; x_next=u
+                # would incorrectly require u=1.5 outside the [-1,1] limit.
+                model = DeclarativeDynamics({"interface": raw, "representation": "continuous_polynomial",
+                    "A": [[0.]], "B": [[1.]], "E": [[0.]], "C": [[1.]], "time_unit": "s",
+                    "derivative_units": ["m/s"], "integration": {"method": method, "substeps": 1,
+                                                                 "input_hold": "zero_order_hold"}})
+                report = steady_targets(model, plan, OperationContext())
+                self.assertEqual(report["method"], "bounded_zero_derivative")
+                self.assertEqual(report["conditions"][0]["equilibrium"], "feasible")
+                A, B, E, _, bias = affine_equations(model)
+                np.testing.assert_allclose(A @ [1.5] + B @ [.5] + E @ [0.] + bias, [1.55])
+
+    def test_invalid_collection_fields_and_features(self):
+        spec = declaration()
+        config = configuration()
+        config["scenarios"][0]["reference_sequence"] = [[0.2], [False], [0.1], [0.2]]
+        with self.assertRaisesRegex(ContractError, r"scenarios\[0\].*finite numeric"):
+            build_expert_collection_plan(physical(), spec, config)
         config=configuration();config["scenarios"][0]["comment"]="irrelevant"
         with self.assertRaisesRegex(ContractError,"Unknown scenario"):
             build_expert_collection_plan(physical(),spec,config)
@@ -335,8 +482,13 @@ class ExternalExpertTests(unittest.TestCase):
 
     def test_plant_subtick_violation_and_cancellation_archive_prefix_without_training_artifact(self):
         expert, plant, _, _ = self.register(plant_gain=50.)
-        with self.assertRaisesRegex(ExpertCollectionStopped,"subtick"):
+        with self.assertRaisesRegex(ExpertCollectionStopped,"subtick") as failure:
             self.collect(expert,plant)
+        why = failure.exception.report["failure"]
+        self.assertEqual(why["operation_phase"], "plant_subtick")
+        self.assertIn(why["plant_subtick_index"], (0, 1))
+        self.assertTrue(why["during_prefix"])
+        self.assertGreater(why["observed_bound_violations"][0]["excess"], 0)
         expert,plant,_,_=self.register()
         events=[]
         def emit(event):
@@ -345,7 +497,9 @@ class ExternalExpertTests(unittest.TestCase):
         with self.assertRaises(ExpertCollectionCancelled):self.collect(expert,plant,context=OperationContext(emit=emit))
         failed=sorted((self.ws.path/"failed").glob("external_expert_dataset-*"),key=lambda p:p.stat().st_mtime_ns)[-1]
         report=read_json(failed/"report.json")
-        self.assertEqual(report["valid_rows"],4);self.assertEqual(len(report["trajectories"]),1)
+        self.assertEqual(report["valid_rows"], 4 + 5 * 3)
+        self.assertEqual([row["completed_steps"] for row in report["trajectories"]], [4, 3, 3, 3, 3, 3])
+        self.assertTrue(report["later_trajectories_started"])
         self.assertEqual(report["failure"]["phase"],"after_completed_trajectory")
         self.assertFalse(any(row["kind"]=="external_expert_dataset" for row in self.ws.manifest["artifacts"].values()))
 

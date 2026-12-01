@@ -313,17 +313,25 @@ def _proxy_coverage(workspace,candidate_id,resolved,interface):
     return {'candidate':meta['id'],'report_sha256':meta['files']['report.json'],'training_coverage':coverage,'joint_coverage_proved':False}
 
 
-def validate_differentiable_model(workspace,original_id,candidate_id,config,context=None,*,reference_dataset_id):
-    """Publish an inactive validation receipt for existing candidate/source IDs."""
-    from .modeling import load_model
+def prepare_recorded_validation(workspace, original_id, candidate_id, config, reference_dataset_id):
+    """Check recorded arrays, selected rows and physical bounds without loading executable source."""
     from .predictive import _read_sampled
-    context=context or OperationContext();original_root,original=workspace.resolve(original_id)
-    candidate_root,candidate_meta=workspace.resolve(candidate_id);interface=ModelInterface.parse(original['interface']);interface.compatible(ModelInterface.parse(candidate_meta['interface']))
+    _,original=workspace.resolve(original_id)
+    _,candidate_meta=workspace.resolve(candidate_id);interface=ModelInterface.parse(original['interface']);interface.compatible(ModelInterface.parse(candidate_meta['interface']))
     resolved=resolve_validation_config(config,interface)
     arrays,_,split,recorded_interface,dataset=_read_sampled(workspace,reference_dataset_id);interface.compatible(recorded_interface)
     if original_id not in {p['id'] for p in dataset['parents']} or dataset.get('source',{}).get('kind')!='plant_simulator' or dataset['source'].get('model')!=original_id or dataset['source'].get('measured') is not False:
         raise ContractError('Reference dataset must bind the exact original simulator artifact; user-supplied numeric JSON is not original-Plant evidence')
     cases,selected=_reference_cases(arrays,split,interface,resolved);training_coverage=_proxy_coverage(workspace,candidate_id,resolved,interface)
+    return original,candidate_meta,interface,resolved,arrays,dataset,cases,selected,training_coverage
+
+
+def validate_differentiable_model(workspace,original_id,candidate_id,config,context=None,*,reference_dataset_id):
+    """Publish an inactive validation receipt for existing candidate/source IDs."""
+    from .modeling import load_model
+    context=context or OperationContext()
+    original,candidate_meta,interface,resolved,arrays,dataset,cases,selected,training_coverage=prepare_recorded_validation(
+        workspace, original_id, candidate_id, config, reference_dataset_id)
     context.check();candidate=load_model(workspace,candidate_id);candidate.interface.compatible(interface)
     result=_validate_recorded(candidate,interface,arrays,cases,selected,resolved,context)
     bindings={key:{'id':meta['id'],'metadata_hash':workspace.manifest['artifacts'][meta['id']]['metadata_hash']} for key,meta in [('original',original),('candidate',candidate_meta),('dataset',dataset)]}

@@ -15,7 +15,7 @@ const source=await readFile(process.env.CONTROL_TEST_CLIENT_BUNDLE??resolve(impo
 const workspace='D:\\control cases\\现场 数据', sessionId='native-model-session', handle={workspace,card_id:'immutable-card-1'};
 const scopes=['signals','training'];
 
-async function fixture({attempt,professionalSession=sessionId,matlab=false}={}) {
+async function fixture({attempt,professionalSession=sessionId,matlab=false,promptFailures=0}={}) {
   const dom=new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>',{url:'http://localhost/'});
   const previous={window:globalThis.window,document:globalThis.document,act:globalThis.IS_REACT_ACT_ENVIRONMENT};
   globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.IS_REACT_ACT_ENVIRONMENT=true;
@@ -24,7 +24,7 @@ async function fixture({attempt,professionalSession=sessionId,matlab=false}={}) 
   function snapshot() {return {...handle,role:'model',intent_id:'intent-1',operation:'prepare_supervised_dataset',
     ...(matlab ? {operation:'sample_model',matlab_scope:{operation:'sample_model',variants:['trial','full'],
       dedicated_session:{pid:235},ttl_seconds:1800,dispatch_timeout_seconds:300,write_directory:workspace},
-      matlab_grant:{state:confirmed?'active':'expired'}} : {}),
+      matlab_grant:{state:confirmed?'active':'expired',authorizing_command:{command_id:'native-grant'}}} : {}),
     requirements:scopes.map(scope=>({scope,reviewPayload:scope==='signals'?{worksheet:'现场记录',split:{mode:'trip'}}:{epochs:21},
       ...(scope==='training'?{effective_settings:{epochs:21,hidden_dims:[17,9]}}:{})})),
     statuses:Object.fromEntries(scopes.map(scope=>[scope,{confirmation_state:matlab||confirmed?'confirmed':'pending'}])),
@@ -38,7 +38,12 @@ async function fixture({attempt,professionalSession=sessionId,matlab=false}={}) 
   plugin.apply({slots:{inject:(name,fn)=>fn(),register:(spec,component)=>entries.set(spec.name,{spec,component})},
     effect:(fn)=>fn(),uiConversation:{events:{register:value=>{definition=value;return ()=>{};}}},
     jobs:{state:()=>{},watchRows:()=>()=>{},observe:()=>()=>{}},
-    remote:{commands:{execute:async(s,line)=>{
+    remote:{session:{prompt:async request=>{
+      calls.push({name:'prompt',args:request});assert.equal(request.sessionId,sessionId);assert.equal(request.mode,'queue');
+      assert.equal(request.requestId,'control-review-'+handle.card_id+(matlab?'-native-grant':''));
+      if (promptFailures-- > 0) throw new Error('连接中断');
+      return {ok:true,value:{}};
+    }},commands:{execute:async(s,line)=>{
       const at=line.indexOf(' '),name=line.slice(1,at),args=JSON.parse(line.slice(at+1));
       calls.push({name,args});
       if(stale || s!==sessionId) return {ok:true,value:{result:{kind:'error',text:'旧版本或其他会话的确认卡不可用'}}};
@@ -72,9 +77,9 @@ test('chat renders current Host values, shows diffs and sends one native human c
     const body=f.dom.window.document.body;assert.match(body.textContent,/现场记录/);assert.match(body.textContent,/18 → 21/);assert.doesNotMatch(body.textContent,/unauthenticated/);
     assert.match(body.textContent,/实际训练参数（含自动取值）/);assert.match(body.textContent,/\[17,9\]/);
     assert.deepEqual(f.calls.map(call=>call.name),['control-card-status']);
-    await f.click('确认以上摘要',2);
-    assert.deepEqual(f.calls.map(call=>call.name),['control-card-status','control-confirm']);
-    assert.equal(f.button('以上摘要已确认').disabled,true);assert.match(body.textContent,/发送“继续”/);
+    await f.click('确认并继续执行',2);
+    assert.deepEqual(f.calls.map(call=>call.name),['control-card-status','control-confirm','prompt']);
+    assert.equal(f.button('以上摘要已确认').disabled,true);assert.match(body.textContent,/续跑请求已提交/);
     const definition=f.definition;
     const call={type:'tool/call',seq:8,data:{name:'control_prepare_review',callId:'a'}}, result={type:'tool/result',surfaceOp:'append',data:{message:{source:{callId:'a'},content}}};
     assert.equal(definition.match(call).role,'start');assert.equal(definition.match(result).id,'a');
@@ -87,6 +92,21 @@ test('chat renders current Host values, shows diffs and sends one native human c
   }finally{await f.close();}
 });
 
+test('a failed continuation retries the same request id without signing the card again',async()=>{
+  const f=await fixture({promptFailures:1});try{
+    const row=f.entries.get('tool.call.toolview'),content=[{type:'text',text:JSON.stringify(handle)}];
+    await f.render(React.createElement(row.component,{phase:'result',block:{content},...row.spec.inject(sessionId)}));
+    await f.click('确认并继续执行');
+    assert.match(f.dom.window.document.body.textContent,/连接中断/);
+    await f.click('重新读取');
+    await f.click('继续已签署阶段');
+    assert.deepEqual(f.calls.map(c=>c.name),['control-card-status','control-confirm','prompt','control-card-status','control-card-status','prompt']);
+    const ids=f.calls.filter(c=>c.name==='prompt').map(c=>c.args.requestId);
+    assert.equal(ids[0],ids[1]);
+    assert.match(f.dom.window.document.body.textContent,/续跑请求已提交/);
+  }finally{await f.close();}
+});
+
 test('expired task grant remains actionable even when the business summary was already signed',async()=>{
   const f=await fixture({matlab:true});try{
     const row=f.entries.get('tool.call.toolview'),content=[{type:'text',text:JSON.stringify(handle)}];
@@ -94,7 +114,7 @@ test('expired task grant remains actionable even when the business summary was a
     assert.match(f.dom.window.document.body.textContent,/专用进程 PID 235/);
     assert.equal(f.button('重新授权本次 MATLAB 操作').disabled,false);
     await f.click('重新授权本次 MATLAB 操作',2);
-    assert.deepEqual(f.calls.map(call=>call.name),['control-card-status','control-confirm']);
+    assert.deepEqual(f.calls.map(call=>call.name),['control-card-status','control-confirm','prompt']);
     assert.equal(f.button('以上摘要已确认').disabled,true);
   }finally{await f.close();}
 });
@@ -151,7 +171,7 @@ test('foreign session, failed status and a revision changed after display never 
     assert.match(f.dom.window.document.body.textContent,/其他会话/);
     assert.equal(f.dom.window.document.querySelector('[aria-label="工程确认卡"]'),null);
     assert.equal(f.calls.filter(call=>call.name==='control-confirm').length,0);
-    await render(sessionId);f.expire();await f.click('确认以上摘要');
+    await render(sessionId);f.expire();await f.click('确认并继续执行');
     assert.match(f.dom.window.document.body.textContent,/旧版本/);
     assert.doesNotMatch(f.dom.window.document.body.textContent,/以上摘要已确认/);
     assert.equal(f.calls.filter(call=>call.name==='control').length,0);

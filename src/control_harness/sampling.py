@@ -15,6 +15,7 @@ import math
 import numpy as np
 
 from .contracts import ContractError, ModelInterface, canonical_hash
+from .collection_feasibility import PrefixProbe, affine_equations
 from .runtime import Cancelled, OperationContext
 
 MAX_BATCH_SCALAR_VALUES = 5_000_000
@@ -82,8 +83,18 @@ def _bounds(variables):
 
 def _within(value, variables, name):
     lower, upper = _bounds(variables)
-    if np.any(value < lower - 1e-12) or np.any(value > upper + 1e-12):
-        raise ContractError(f"{name} is outside declared interface bounds")
+    outside = (value < lower - 1e-12) | (value > upper + 1e-12)
+    if np.any(outside):
+        position = tuple(np.argwhere(outside)[0])
+        column = position[-1]
+        actual = float(np.asarray(value)[position])
+        variable = variables[column]
+        error = ContractError(f"{name} is outside declared interface bounds: {variable.name}={actual} "
+                              f"{variable.unit} outside [{variable.lower}, {variable.upper}]")
+        error.violation = {"signal": variable.name, "unit": variable.unit, "value": actual,
+                           "lower": variable.lower, "upper": variable.upper,
+                           "excess": max(variable.lower-actual, actual-variable.upper)}
+        raise error
 
 
 def _rates(value, width, name):
@@ -141,7 +152,10 @@ def _check_coupled(constraints, x, u, d, *, inputs_only=False):
             raise ContractError(f"Linear coupled constraint {item['name']} evaluation is non-finite")
         if ((item["lower"] is not None and value < item["lower"] - 1e-12)
                 or (item["upper"] is not None and value > item["upper"] + 1e-12)):
-            raise ContractError(f"Linear coupled constraint {item['name']} is violated")
+            error = ContractError(f"Linear coupled constraint {item['name']} is violated: {value} "
+                                  f"outside [{item['lower']}, {item['upper']}]")
+            error.violation = {"constraint": item["name"], "value": value, "lower": item["lower"], "upper": item["upper"]}
+            raise error
 
 
 def _profile(spec, variables, initial, rate, dt, duration, steps, rng, name):
@@ -410,7 +424,7 @@ def _safe(value):
     return value if value is None or isinstance(value, str) else {"unsupported_type": type(value).__name__}
 
 
-def collect(adapter, plan, context=None, journal=None):
+def collect(adapter, plan, context=None, journal=None, *, probe_backend="live_adapter"):
     """Reset once per trajectory, stop at first invalid transition, retain prefix."""
     plan = _validated_plan(plan)
     interface = _interface(adapter.interface)
@@ -424,6 +438,8 @@ def collect(adapter, plan, context=None, journal=None):
         "rate_semantics": "abs(command[k]-previous_command)/dt including the first command",
         "data_semantics": "single-Plant simulated transitions; measurement attribution is caller-owned",
         "hidden_memory_used_as_state": False, "sufficient_excitation_proved": False, "stability_proved": False}
+    prefix = PrefixProbe(probe_backend)
+    report["feasibility_probe"] = prefix.report
     attempt = {"trajectory_id": None, "step_index": None, "time": None}
     def arrays():
         return {key: np.asarray(values, dtype=np.float64).reshape((-1, width)) if width else np.empty((len(values), 0))
@@ -432,6 +448,31 @@ def collect(adapter, plan, context=None, journal=None):
     try:
         context.check()
         report["adapter"] = json.loads(json.dumps(adapter.describe(), allow_nan=False)) if callable(getattr(adapter, "describe", None)) else {"description_available": False}
+        # When the selected original adapter exposes exact affine equations,
+        # check every condition before calling step on even the first one.
+        # Source callables and replay adapters get only the live checks below.
+        matrices = affine_equations(getattr(adapter, "model", None))
+        report["static_prefix_check"] = {"method": "unavailable", "checked_trajectories": 0}
+        if matrices is not None:
+            A, B, E, C, bias = matrices
+            probe_steps = min(plan["steps"], prefix.report["max_prefix_steps"])
+            report["static_prefix_check"].update(method="registered_affine_equations", steps_per_trajectory=probe_steps)
+            for trajectory in plan["trajectories"]:
+                context.check()
+                x = np.asarray(trajectory["x0"])
+                for k in range(probe_steps):
+                    u, d = np.asarray(trajectory["u"][k]), np.asarray(trajectory["d"][k])
+                    attempt = {"trajectory_id": trajectory["trajectory_id"], "step_index": k, "time": trajectory["t"][k],
+                               "phase": "affine_prefix_preflight", "x": x, "u": u, "d": d}
+                    _check_coupled(plan["coupled_constraints"], x, u, d)
+                    _within(C @ x, interface.outputs, "y")
+                    x = _array(A @ x + B @ u + E @ d + bias, (interface.nx,), "affine next_x")
+                    attempt.update(next_x=x)
+                    _within(x, interface.states, "next_x")
+                    _within(C @ x, interface.outputs, "next_y")
+                    _check_coupled(plan["coupled_constraints"], x, u, d)
+                report["static_prefix_check"]["checked_trajectories"] += 1
+            context.progress("sampling_static_feasibility", **report["static_prefix_check"])
         for index, trajectory in enumerate(plan["trajectories"]):
             attempt = {"trajectory_id": trajectory["trajectory_id"], "step_index": 0, "time": 0.0, "phase": "reset"}
             context.check()
@@ -442,6 +483,8 @@ def collect(adapter, plan, context=None, journal=None):
                     rows[key].extend(committed[key])
                 journal.commit(index, trajectory, committed)
                 report["completed_trajectories"] += 1
+                for k in range(min(plan["steps"], prefix.report["max_prefix_steps"])):
+                    prefix.valid(k, plan["steps"], trajectory["trajectory_id"], context, restored=True)
                 continue
             x0 = _array(trajectory["x0"], (interface.nx,), "x0")
             returned = adapter.reset(x0.copy())
@@ -481,6 +524,7 @@ def collect(adapter, plan, context=None, journal=None):
                     rows[key].append(value.copy())
                 rows["trajectory_id"].append(trajectory["trajectory_id"])
                 rows["time"].append(trajectory["t"][k])
+                prefix.valid(k, plan["steps"], trajectory["trajectory_id"], context)
             report["completed_trajectories"] += 1
             if journal:
                 length = plan["steps"]
@@ -496,6 +540,10 @@ def collect(adapter, plan, context=None, journal=None):
                      "attempted": _safe(attempted), "nonfinite_indices": nonfinite,
                      "reason": str(error), "error_type": type(error).__name__},
             invalid_transition_in_arrays=False)
+        if hasattr(error, "violation"):
+            report["failure"]["observed_bound_violation"] = error.violation
+        report["failure"]["during_prefix"] = (attempt["step_index"] is not None and
+                                              attempt["step_index"] < prefix.report["max_prefix_steps"])
         failure = SamplingCancelled if isinstance(error, Cancelled) else SamplingStopped
         raise failure(str(error), arrays(), report) from error
     report.update(status="completed", valid_rows=len(rows["x"]), invalid_transition_in_arrays=False)

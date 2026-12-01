@@ -1,5 +1,5 @@
 import React,{createContext,useContext,useEffect,useId,useState} from 'react';
-import {networkOps,networkConfig,networkPath,operations,parseNumericInput,parseObject,pretty} from './form-schema.mjs';
+import {networkOps,networkConfig,networkPath,operationDefaults,operations,parseNumericInput,parseObject,pretty} from './form-schema.mjs';
 
 const FieldValidation=createContext(null);
 
@@ -70,11 +70,30 @@ export function DataInterfaceFields({value,onChange,external=false}){
 }
 
 export function ParameterFields({operation,config,set,replaceConfig,onInvalid}){
+  function choosePurpose(purpose) {
+    if (operation !== 'train_external_imitation' || !config.network) {
+      set('purpose', purpose);
+      return;
+    }
+    const standalone = operationDefaults(operation).config.network;
+    const seedBudget = {epochs:40, patience:8};
+    const previous = config.purpose === 'pgac_seed' ? seedBudget : standalone;
+    const next = purpose === 'pgac_seed' ? seedBudget : standalone;
+    const network = {...config.network};
+    for (const key of ['epochs','patience']) {
+      if (network[key] === previous[key]) network[key] = next[key];
+    }
+    replaceConfig({...config, purpose, network});
+  }
   const object=(path,label,rows=3)=><JsonField key={path} label={label} value={path.split('.').reduce((x,k)=>x?.[k],config)} onChange={v=>set(path,v)} onInvalid={onInvalid} rows={rows}/>;
   const number=(path,label,min=0)=><NumericField key={path} label={label} value={path.split('.').reduce((x,k)=>x?.[k],config)} min={min} onChange={v=>set(path,v)}/>;
   const text=(path,label)=><label key={path}>{label}<input value={path.split('.').reduce((x,k)=>x?.[k],config)??''} onChange={e=>set(path,e.target.value||undefined)}/></label>;
   const data=['prepare_supervised_dataset','import_expert_data'].includes(operation),adapter=['register_plant','register_expert'].includes(operation);
   return <FieldValidation.Provider value={onInvalid}>
+    {operation==='optimize_external_policy'&&<label className="control-checkbox">
+      <input type="checkbox" checked={config.evaluate_after_training===true} onChange={e=>set('evaluate_after_training',e.target.checked||undefined)}/>
+      在同一阶段签署并执行本次候选的原对象闭环验收（Python 对象）。不勾选时停在候选产物。
+    </label>}
     <small>数值留空表示未声明：有后端默认时采用默认，必填项需补全；坏输入会阻止执行，实际值以解析配置 / 报告为准。</small>
     <NetworkFields operation={operation} config={config} set={set} onInvalid={onInvalid}/>
     {data&&<><DataInterfaceFields value={config.interface} onChange={v=>set('interface',v)} external={operation==='import_expert_data'}/><div className="control-parameters">
@@ -102,7 +121,8 @@ export function ParameterFields({operation,config,set,replaceConfig,onInvalid}){
     {operation==='recommend_sampling'&&object('overrides','采样建议的显式覆盖参数')}
     {operation==='train_predictive_model'&&<>{object('C','显式输出映射 C')}{object('max_rollout_state_nrmse','预先声明的逐状态递推门限（可选）')}</>}
     {operation==='train_supervised'&&object('max_test_nrmse','预先声明的测试 NRMSE 门限（可选）')}
-    {operation==='train_external_imitation'&&<>{object('action_metric_scale','动作指标尺度："train_std" 或显式正数列表')}{object('max_test_action_nrmse','预先声明的动作 NRMSE 门限（可选）')}</>}
+    {['recommend_imitation_network','train_external_imitation'].includes(operation)&&<Choice label="模仿策略用途" value={config.purpose??'standalone'} values={[[ 'standalone','独立模仿策略'],['pgac_seed','仅作为 PGAC 初值']]} onChange={choosePurpose}/>}
+    {operation==='train_external_imitation'&&<>{object('action_metric_scale','动作指标尺度："train_std" 或显式正数列表')}{config.purpose==='pgac_seed'?<small>按上方网络预算训练。验证集用于检查动作投影，测试集留到最终验收；初值仅供训练。</small>:object('max_test_action_nrmse','预先声明的动作 NRMSE 门限（可选）')}</>}
     {operation==='train_pinn'&&<fieldset><legend>真实物理损失与能力范围</legend><Choice label="条件参数化" value={config.conditional_parameterization} values={['free_mlp','affine_initial_power']} onChange={v=>set('conditional_parameterization',v)}/><div className="control-parameters">{number('loss_weights.data','数据项权重')}{number('loss_weights.physics','物理残差权重')}{number('loss_weights.initial','初值项权重')}</div><label className="control-checkbox"><input type="checkbox" checked={config.ablation===true} onChange={e=>set('ablation',e.target.checked)}/>明确执行关闭物理项的对照</label>{object('acceptance','预先声明的温度 / 残差 / 初值门限（可选）')}<small>当前仅支持热过程条件 ODE 轨迹；关闭物理项会标记 ablation，不能作为任意 Plant step 交给 MPC。</small></fieldset>}
     {operation==='prepare_pinn_problem'&&<>{object('equation','热 ODE 方程模板与明确 SI 参数')}{object('domain','时间、初温、恒定功率条件域')}{object('normalization','明确的时间 / 温度 / 功率 / 物理残差尺度')}{object('conditions','完整条件及 train/validation/test 分组')}{text('reference_file','材料内参考 CSV')}{object('reference_columns','参考 CSV 列位置与表头')}{text('collocation_file','材料内固定训练配点 CSV')}{object('collocation_columns','配点 CSV 列位置与表头')}{object('units','各字段单位')}{object('source','参考数据实际来源')}</>}
     {['synthesize_mpc','tune_controller','design_controller'].includes(operation)&&<fieldset><legend>MPC 设计 / 调参参数</legend>

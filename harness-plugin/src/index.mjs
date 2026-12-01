@@ -132,24 +132,30 @@ export function apply(ctx, config) {
     request.config = {...request.config,plan_refs:refs};
     return card;
   }
-  async function admitResources(request, agent, policy, signal, card) {
-    await preflight({workspace:request.workspace,policy,signal,operation:request.operation,agent});
+  async function reserveMatlab(request, agent, card) {
     if (!await requiresMatlabBatch(request)) return null;
     assertMatlabBatchAvailable(ctx,config,agent);
     if (!card?.matlab_scope) throw new Error('MATLAB_TASK_GRANT_REQUIRED：请为本次操作生成确认卡，核对专用 MATLAB 的范围并点击授权。');
     return matlabGrants.reserve({request,agent,card});
   }
-  async function admit(agentName,args,agent,signal) {
+  async function admit(agentName,args,agent,signal,{deferResources=false}={}) {
     signal.throwIfAborted();
     const policy = ctx.sandboxPolicy.resolve({ session: agent.session });
+    if (args.card_id && args.inputs === undefined && args.config === undefined && args.config_file === undefined) {
+      const card = await casePlans.cardStatus({workspace:args.workspace,card_id:args.card_id,agent,role:agentName});
+      if (card.operation !== args.operation || !card.execution_request)
+        throw new Error('This stage or legacy card needs the full reviewed inputs and config');
+      args = {...args,...card.execution_request};
+    }
     const request = await prepareExecution({...args,agent:agentName}, policy, {structured:args.card_id !== undefined});
     if (args.next_training !== undefined) throw new Error('next_training belongs to the review card only');
     await ensureProfessionalPreset(ctx, agent);
     const card = args.card_id !== undefined ? await selectCardVersions(request,args.card_id,agent,agentName) : undefined;
     const confirmation = await casePlans.authorizeRequest({ request, agent, role:agentName });
     if (args.card_id !== undefined && !confirmation) throw new Error('This request no longer uses the reviewed engineering scopes');
-    const grant = await admitResources(request,agent,policy,signal,card);
-    return {request,agentName,agent,policy,confirmation,grant};
+    await preflight({workspace:request.workspace,policy,signal,operation:request.operation,agent});
+    const grant = deferResources ? null : await reserveMatlab(request,agent,card);
+    return {request,agentName,agent,policy,confirmation,grant,card};
   }
 
   async function startAdmitted(admission,signal,toolCall,writer,collectionResume) {
@@ -185,8 +191,28 @@ export function apply(ctx, config) {
     return { jobId, attemptId: writer.record.attemptId, workspace,
       ...(writer.record.recoveredFrom ? { recoveredFrom: writer.record.recoveredFrom } : {}) };
   }
-  const submit = async (agentName,args,agent,signal,toolCall) =>
-    startAdmitted(await admit(agentName,args,agent,signal),signal,toolCall);
+  async function submit(agentName,args,agent,signal,toolCall) {
+    const replay = Boolean(args.card_id && args.inputs === undefined && args.config === undefined && args.config_file === undefined);
+    const admission = await admit(agentName,args,agent,signal,{deferResources:replay});
+    if (!replay) return startAdmitted(admission,signal,toolCall);
+    const {request,card} = admission, {workspace} = request;
+    const variant = card.matlab_grant?.authorizing_command?.command_id;
+    const reviewedCard = variant ? [card.card_id,variant] : card.card_id;
+    const writer = await history.create({workspace,owner:agent.id,agentName,request,
+      limits:resourceLimits(card.matlab_scope ? {scope:card.matlab_scope} : null),reviewedCard});
+    if (writer.existingAttempt) {
+      const prior = await history.read(workspace,writer.existingAttempt,agent.id,ctx.jobs);
+      if (!prior.nativeJobId) throw new Error('该签卡已登记尝试 '+prior.attemptId+'，请查看该尝试状态和恢复入口。');
+      return {workspace,jobId:prior.nativeJobId,attemptId:prior.attemptId};
+    }
+    try {
+      admission.grant = await reserveMatlab(request,agent,card);
+    } catch (error) {
+      await writer.append({state:'failed',outcome:{status:'failed',cleanupVerified:true,detail:error.message}});
+      throw error;
+    }
+    return startAdmitted(admission,signal,toolCall,writer);
+  }
   ctx.commands.register({
     definitionId: '@control-engineering/harness-bundle/help', name: 'control-help',
     description: 'Read the operation catalog, required inputs and engineering prerequisites',
@@ -390,7 +416,7 @@ export function apply(ctx, config) {
         inputs: { type: 'object', additionalProperties: true, description: 'Operation-specific required artifact ids/source paths. Obtain the exact inputsSchema from control_help({operation}); do not infer names.' },
         config: { type: 'object', additionalProperties: true, description: 'Operation-specific settings. Obtain configSchema and prerequisites from control_help({operation}); preserve user-confirmed dimensions, units and conditions.' },
         ...(agentName === 'lightweight' ? {config_file:{type:'string',description:'Use the same workspace-root JSON filename reviewed for this job, instead of inline config.'}} : {}),
-        card_id: {type:'string',description:'Returned structured review card from this Session. The Host selects and verifies the exact approved versions.'},
+        card_id: {type:'string',description:'Returned structured review card from this Session. For this operation omit both inputs and config to replay the signed Host snapshot. Supply full settings for a planned subsequent stage or a legacy card.'},
       },
       output: {
         schema: { type: 'object', additionalProperties: false,

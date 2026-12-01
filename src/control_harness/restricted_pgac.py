@@ -19,7 +19,7 @@ from .artifacts import atomic_json, file_hash, read_json
 from .checkpoints import authorized_checkpoint_path, current_checkpoint, load_checkpoint, restore_training, save_checkpoint, seed_training, training_contract
 from .contracts import ContractError, DataInterface, ModelInterface, canonical_hash
 from .runtime import OperationContext
-from .pgac_replay import SegmentReplay, normalize_replay
+from .pgac_replay import SegmentReplay, normalize_replay, planned_replay_budget
 from .pgac_scenarios import scenario_series, observation_noise
 from .pgac_tracking import tracking_gate, tracking_index, tracking_less, tracking_summary
 
@@ -464,6 +464,9 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
         start = updates = 0; log = []; best_state = copy.deepcopy(initial_state); best_score = None
         replay = (SegmentReplay(resolved['replay'],selected,raw,plan,original,resolved['domain'])
                   if 'replay' in resolved else None)
+        replay_budget = planned_replay_budget(replay.settings, replay.cases, resolved['epochs'], substeps) if replay is not None else None
+        if replay_budget is not None:
+            context.progress('pgac_planned_budget', **replay_budget)
         epoch_zero_original = None
         if config.get('resume_checkpoint'):
             checkpoint = load_checkpoint(workspace,config['resume_checkpoint'],contract,resolved['epochs'],expected_sha256=config.get('resume_checkpoint_sha256'))
@@ -655,6 +658,7 @@ def train_restricted_pgac(workspace, policy_id, model_id, config, context=None, 
                 for row in original['scenarios'] if row['split']=='validation']
             if replay is not None:
                 report['replay']=replay.summary()
+                report['replay']['planned_budget'] = replay_budget
                 report['replay']['last_committed_checkpoint_bytes']=current_checkpoint(stage.root).stat().st_size
                 report['baseline_predictor_training']=baseline_training
                 report['original_plant_closed_loop']='student_training_only' if replay.state['total_steps'] else 'not_run'

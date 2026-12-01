@@ -24,6 +24,7 @@ def normalize_replay(value):
         'capacity_steps',
         'refresh_every',
         'updates_per_epoch',
+        'max_student_steps',
         'student_fraction',
         'scenarios',
         'expert_families',
@@ -51,6 +52,9 @@ def normalize_replay(value):
         raise ContractError('replay.student_fraction must be in [0,1]')
     if result['mode'] != 'online' and (fraction or 'scenarios' in result):
         raise ContractError('Expert-only replay draws exclusively from existing expert training trajectories')
+    if 'max_student_steps' in result and (type(result['max_student_steps']) is not int or result['max_student_steps'] < 0
+            or result['mode'] != 'online'):
+        raise ContractError('max_student_steps is a nonnegative integer budget for online replay')
     for key in ('family_weights', 'phase_weights', 'expert_families'):
         if key in result and not isinstance(result[key], dict):
             raise ContractError(f'replay.{key} must be an explicit mapping')
@@ -189,6 +193,78 @@ def _episode(arrays, **metadata):
     }
 
 
+def prepare_online_cases(selection, original, plan, rows, settings):
+    """Resolve prospective student conditions and screen frozen physical prefixes without executing the Plant."""
+    interface = selection['physical']
+    spec = selection['plant_spec']
+    if spec is not None and spec['backend'] not in ('python_callable', 'python_factory'):
+        raise ContractError(
+            'Online replay requires the bound Python or registered Torch original Plant; use expert_segments for this adapter'
+        )
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 10000:
+        raise ContractError('Online collection requires explicit nonempty training scenarios')
+    held = [
+        _case(
+            {k: v for k, v in row.items() if k != 'split'} | {'name': row.get('name', 'held')},
+            interface,
+            selection['expert'],
+        )
+        for row in original['scenarios']
+    ]
+    if original.get('condition_source') == 'fresh_holdout':
+        # Previously evaluated expert partitions stay held out even when final
+        # evaluation moves to a new blind set. Names, seeds and duration do not
+        # make the same commanded physical prefix available for student updates.
+        held.extend(
+            _case(case_from_plan(row), interface, selection['expert'])
+            for row in plan['trajectories']
+            if row['split'] in {'validation', 'test'}
+        )
+    distinct = {}
+    total_declared = 0
+    width = (
+        2 * interface.nx
+        + 3 * interface.nu
+        + interface.ny
+        + interface.nd
+        + 2 * len(selection['expert']['observations'])
+    )
+    if settings['capacity_steps'] * width > 5_000_000:
+        raise ContractError('Replay capacity exceeds the five-million stored scalar budget')
+    for row in rows:
+        total_declared += row['steps'] if isinstance(row, dict) and type(row.get('steps')) is int else 0
+        if total_declared * width > 5_000_000:
+            raise ContractError('Replay condition declarations exceed the collection scalar budget')
+        if (
+            isinstance(row, dict)
+            and type(row.get('steps')) is int
+            and row['steps'] > settings['capacity_steps']
+        ):
+            raise ContractError('capacity_steps must hold each complete student episode')
+        case = _case(row, interface, selection['expert'])
+        if any(_same_prefix(case, c) for c in held):
+            raise ContractError(
+                f"Student training scenario {row.get('name')!r} overlaps a frozen validation/test physical prefix"
+            )
+        key = case['physical_signature']
+        if key not in distinct or len(case['reference']) > len(distinct[key]['reference']):
+            distinct[key] = case
+    return list(distinct.values())
+
+
+def planned_replay_budget(settings, cases, epochs, substeps):
+    """Count the signed run's work on normalized, distinct training conditions."""
+    frequency = settings['refresh_every']
+    refreshes = (epochs + frequency - 1) // frequency if settings['mode'] == 'online' else 0
+    student_steps = refreshes * sum(len(case['reference']) for case in cases)
+    limit = settings.get('max_student_steps')
+    if limit is not None and student_steps > limit:
+        raise ContractError(f'Online replay requires {student_steps} student control steps; max_student_steps is {limit}')
+    return {'student_control_steps': student_steps, 'student_plant_substeps': student_steps * substeps,
+            'refreshes': refreshes, 'optimizer_updates': epochs * settings['updates_per_epoch'],
+            'additional_expert_training_labels': 0}
+
+
 class SegmentReplay:
     def __init__(self, settings, selection, raw, plan, original, domain):
         self.settings = settings
@@ -256,62 +332,9 @@ class SegmentReplay:
         self.train_scenarios = defaults
         self.declared_conditions = 0
         if settings['mode'] == 'online':
-            spec = selection['plant_spec']
-            if spec is not None and spec['backend'] not in ('python_callable', 'python_factory'):
-                raise ContractError(
-                    'Online replay requires the bound Python or registered Torch original Plant; use expert_segments for this adapter'
-                )
             rows = settings.get('scenarios', defaults)
-            if not isinstance(rows, list) or not 1 <= len(rows) <= 10000:
-                raise ContractError('Online collection requires explicit nonempty training scenarios')
+            self.cases = prepare_online_cases(selection,original,plan,rows,settings)
             self.declared_conditions = len(rows)
-            held = [
-                _case(
-                    {k: v for k, v in row.items() if k != 'split'} | {'name': row.get('name', 'held')},
-                    self.interface,
-                    selection['expert'],
-                )
-                for row in original['scenarios']
-            ]
-            if original.get('condition_source') == 'fresh_holdout':
-                # Previously evaluated expert partitions stay held out even when final
-                # evaluation moves to a new blind set. Names, seeds and duration do not
-                # make the same commanded physical prefix available for student updates.
-                held.extend(
-                    _case(case_from_plan(row), self.interface, selection['expert'])
-                    for row in plan['trajectories']
-                    if row['split'] in {'validation', 'test'}
-                )
-            distinct = {}
-            total_declared = 0
-            width = (
-                2 * self.interface.nx
-                + 3 * self.interface.nu
-                + self.interface.ny
-                + self.interface.nd
-                + 2 * len(self.observations)
-            )
-            if settings['capacity_steps'] * width > 5_000_000:
-                raise ContractError('Replay capacity exceeds the five-million stored scalar budget')
-            for row in rows:
-                total_declared += row['steps'] if isinstance(row, dict) and type(row.get('steps')) is int else 0
-                if total_declared * width > 5_000_000:
-                    raise ContractError('Replay condition declarations exceed the collection scalar budget')
-                if (
-                    isinstance(row, dict)
-                    and type(row.get('steps')) is int
-                    and row['steps'] > settings['capacity_steps']
-                ):
-                    raise ContractError('capacity_steps must hold each complete student episode')
-                case = _case(row, self.interface, selection['expert'])
-                if any(_same_prefix(case, c) for c in held):
-                    raise ContractError(
-                        'Student training scenario overlaps a frozen validation/test physical prefix'
-                    )
-                key = case['physical_signature']
-                if key not in distinct or len(case['reference']) > len(distinct[key]['reference']):
-                    distinct[key] = case
-            self.cases = list(distinct.values())
             self.train_scenarios = [case['scenario'] for case in self.cases]
             total = sum(len(case['reference']) for case in self.cases)
             if total > settings['capacity_steps'] or total * self.substeps > 500000:

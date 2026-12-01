@@ -223,10 +223,18 @@ def _handoff_routes(workspace, artifact_id, root, metadata, closure, info):
             "scope": "This receipt qualifies only the bound model and sampled validation/domain checks; a bounded surrogate retains proxy gradients and unproved joint coverage."},
             "source_versions": [{"id": artifact_id, "metadata_hash": canonical_hash(metadata)}]}
     if metadata["kind"] == "external_pgac_seed":
+        suggestion = {}
+        if metadata["source"].get("supervised_model"):
+            suggestion["epochs"] = 80
+            from .external_policy_evaluation import _selection
+            selection = _selection(workspace, artifact_id, pgac_seed=True)
+            adapter = selection.get("plant_spec") or {}
+            if selection["applicable"] and adapter.get("backend") in {None, "python_callable", "python_factory"}:
+                suggestion["replay"] = {"mode": "online", "refresh_every": 4, "updates_per_epoch": 6}
         return {"artifact_id": artifact_id, "kind": kind, "status": "needs_input", "handoff": {
             "agent": "lightweight", "operation": "optimize_external_policy", "inputs": {"policy": artifact_id},
             "missing_inputs": ["model", "validation"], "missing_config": ["确认训练工况及独立的原对象验收门限"],
-            "interface": metadata["interface"], "config_suggestions": {},
+            "interface": metadata["interface"], "config_suggestions": suggestion,
             "scope": "此 Actor 仅供训练。保留其来源状态，先记录第 0 轮，再在独立原对象工况验收更新后的权重。"}}
     if metadata["kind"] == "external_pgac_candidate":
         report = read_json(root / "report.json")

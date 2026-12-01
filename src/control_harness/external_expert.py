@@ -13,8 +13,9 @@ import numpy as np
 
 from .artifacts import Workspace, atomic_json, confined, file_hash, read_json
 from .contracts import ContractError, DataInterface, MaterialInterface, ModelInterface, canonical_hash
+from .collection_feasibility import PrefixProbe, check_initial_outputs, reject_overlapping_splits, steady_targets
 from .data import trajectory_split
-from .expert_adapter import ExpertFailure, load_external_expert, validate_expert_spec, validate_python_expert_source
+from .expert_adapter import ExpertFailure, check_expert_bounds, load_external_expert, validate_expert_spec, validate_python_expert_source
 from .pgac_scenarios import SCHEDULE_FIELDS, condition_hash, normalize_schedule, observation_noise, scenario_series
 from .runtime import Cancelled, OperationContext
 
@@ -76,8 +77,13 @@ def _plant_selection(workspace, plant_id):
 
 
 def _vector(value, width, label):
-    if not isinstance(value, list) or len(value) != width or any(type(item) not in {int, float} or not math.isfinite(item) for item in value):
-        raise ContractError(label + " must be an explicit finite numeric JSON vector")
+    try:
+        valid = (isinstance(value, list) and len(value) == width and
+                 all(type(item) in (int, float) and math.isfinite(item) for item in value))
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ContractError(f"{label} must be an explicit finite numeric JSON vector of width {width}")
     return [0. if float(item) == 0 else float(item) for item in value]
 
 
@@ -86,15 +92,7 @@ def _bounded(value, variables, label):
     if array.shape != (len(variables),) or not np.isfinite(array).all(): raise ExpertFailure(label + " is nonfinite or has wrong dimensions")
     lower = np.asarray([item.lower for item in variables])
     upper = np.asarray([item.upper for item in variables])
-    outside = (array < lower - 1e-12) | (array > upper + 1e-12)
-    if outside.any():
-        error = ExpertFailure(label + " violates declared physical bounds")
-        error.bound_violations = [
-            {"signal": variables[k].name, "unit": variables[k].unit, "value": float(array[k]),
-             "lower": float(lower[k]), "upper": float(upper[k]),
-             "excess": float(max(lower[k] - array[k], array[k] - upper[k]))}
-            for k in np.flatnonzero(outside)]
-        raise error
+    check_expert_bounds(array, variables, lower, upper, label + " violates declared physical bounds")
     return array
 
 
@@ -117,13 +115,13 @@ def build_expert_collection_plan(physical, expert_spec, config):
             raise ContractError("Unknown scenario fields or invalid explicit control-update steps")
         if "name" in scenario and (not isinstance(scenario["name"], str) or not scenario["name"].strip()): raise ContractError("Scenario name must be nonempty text")
         label = f"scenarios[{index}] ({scenario.get('name', 'unnamed')})"
-        fields = {"x0": _vector(scenario.get("initial_state"), interface.nx, "initial_state"),
-            "reference": _vector(scenario.get("reference"), interface.ny, "reference"),
-            "disturbance": _vector(scenario.get("disturbance"), interface.nd, "disturbance"),
-            "initial_action": _vector(scenario.get("initial_previous_action"), interface.nu, "initial_previous_action")}
+        fields = {"x0": _vector(scenario.get("initial_state"), interface.nx, label + ".initial_state"),
+            "reference": _vector(scenario.get("reference"), interface.ny, label + ".reference"),
+            "disturbance": _vector(scenario.get("disturbance"), interface.nd, label + ".disturbance"),
+            "initial_action": _vector(scenario.get("initial_previous_action"), interface.nu, label + ".initial_previous_action")}
         for key, variables in (("x0", interface.states), ("reference", interface.outputs), ("disturbance", interface.disturbances), ("initial_action", interface.controls)):
             try: _bounded(fields[key], variables, key)
-            except ExpertFailure as error: raise ContractError(str(error)) from error
+            except ExpertFailure as error: raise ContractError(f"{label}: {error}; {error.bound_violations}") from error
         try:
             fields.update(normalize_schedule(scenario, interface, spec))
         except ContractError as error:
@@ -149,6 +147,9 @@ def build_expert_collection_plan(physical, expert_spec, config):
     for row in trajectories:
         row["time"] = [step * spec["control_period"] for step in range(row["steps"])]
         row["split"] = membership[row["trajectory_id"]]
+    reject_overlapping_splits((row["split"], [*row["x0"], *row["initial_action"]],
+                               np.column_stack((scenario_series(row, "reference"), scenario_series(row, "disturbance"))),
+                               scenarios[row["trajectory_id"]].get("name", row["trajectory_id"])) for row in trajectories)
     plan = {"schema_version": 1, "interface": interface.to_dict(), "control_period": spec["control_period"], "plant_substeps": substeps,
         "trajectories": trajectories, "split": partitions, "split_origin": "explicit_scenario_partition" if explicit_split else "newly_partitioned_whole_trajectories",
         "seed": seed, "expert_spec_hash": canonical_hash(spec), "plant_dt": interface.sample_time,
@@ -209,70 +210,195 @@ def _rows_arrays(rows, spec):
     return arrays
 
 
-def _collect_python(plant, expert, plan, context, journal=None):
-    i, spec = plant.interface, expert.spec
-    rows = {key: [] for key in ("observation", "reference", "d", "previous_u", "u", "x", "next_x", "plant_y", "next_y", "trajectory_id", "time")}
-    diagnostics, summaries, diagnostic_bytes = [], [], 0
-    trajectory = step = 0
-    try:
-        for index, condition in enumerate(plan["trajectories"]):
-            trajectory = condition["trajectory_id"]; completed = 0
+# Each live pair owns two private Python import namespaces. The declared array and
+# diagnostic budgets apply across the job. A single thread advances one pair at a time.
+_MAX_LIVE_CALLABLE_PAIRS = 32
+_ROW_KEYS = ("observation", "reference", "d", "previous_u", "u", "x", "next_x",
+             "plant_y", "next_y", "trajectory_id", "time")
+
+
+class _ExpertTrajectory:
+    def __init__(self, condition):
+        self.condition = condition
+        self.rows = {key: [] for key in _ROW_KEYS}
+        self.diagnostics = []
+        self.steps = None
+        self.plant = self.expert = None
+        self.step = self.tick = None
+        self.phase = "reset"
+        self.restored = self.committed = False
+
+    def advance(self, plant, expert, plan, context):
+        condition, spec, i = self.condition, expert.spec, plant.interface
+        plant.reset(condition["x0"])
+        if not np.array_equal(_bounded(plant.state, i.states, "reset state"), condition["x0"]):
+            raise ExpertFailure("Plant reset did not restore the confirmed initial state")
+        expert.reset()
+        previous = np.asarray(condition["initial_action"], dtype=np.float64)
+        references = scenario_series(condition, "reference")
+        disturbances = scenario_series(condition, "disturbance")
+        noise = observation_noise(condition, len(spec["observations"]))
+        for step in range(condition["steps"]):
+            self.step, self.tick, self.phase = step, None, "observation"
+            reference, disturbance = references[step], disturbances[step]
             context.check()
-            restored = journal.load(index, condition) if journal else None
-            if restored is not None:
-                committed, prior_diagnostics = restored
-                for key in rows:
-                    rows[key].extend(committed[key])
-                diagnostics.extend(prior_diagnostics)
-                diagnostic_bytes += sum(len(json.dumps(item, allow_nan=False).encode()) for item in prior_diagnostics)
-                journal.commit(index, condition, committed, prior_diagnostics)
-                summaries.append({"trajectory_id": trajectory, "requested_steps": condition["steps"],
-                                  "completed_steps": condition["steps"], "status": "completed"})
-                continue
-            context.check(); plant.reset(condition["x0"]); expert.reset()
-            previous = np.asarray(condition["initial_action"], dtype=np.float64)
-            references = scenario_series(condition, "reference")
-            disturbances = scenario_series(condition, "disturbance")
-            noise = observation_noise(condition, len(spec["observations"]))
-            for step in range(condition["steps"]):
-                reference, disturbance = references[step], disturbances[step]
+            x = _bounded(plant.state, i.states, "current state")
+            y = _bounded(plant.output(), i.outputs, "current output")
+            observation = np.asarray([x[item["index"]] if item["source"] == "state" else y[item["index"]]
+                                      for item in spec["observations"]], dtype=np.float64)
+            observation += noise[step]
+            self.phase = "expert_action"
+            action, diagnostic = expert.act(observation, reference, disturbance, previous)
+            self.phase = "plant_subtick"
+            for self.tick in range(plan["plant_substeps"]):
                 context.check()
-                x = _bounded(plant.state, i.states, "current state"); y = _bounded(plant.output(), i.outputs, "current output")
-                observation = np.asarray([x[item["index"]] if item["source"] == "state" else y[item["index"]] for item in spec["observations"]], dtype=np.float64)
-                observation += noise[step]
-                action, diagnostic = expert.act(observation, reference, disturbance, previous)
-                for tick in range(plan["plant_substeps"]):
-                    context.check(); xn = _bounded(plant.step(action, disturbance), i.states, "next state at Plant subtick")
-                    yn = _bounded(plant.output(), i.outputs, "next output at Plant subtick")
-                diagnostic.update(trajectory_id=trajectory, step_index=step, time=condition["time"][step])
-                size = len(json.dumps(diagnostic, allow_nan=False).encode())
-                if diagnostic_bytes + size > plan["resource_boundary"]["max_diagnostic_bytes"]: raise ExpertFailure("Expert memory diagnostic budget exceeded")
-                record = {"x": x, "next_x": xn, "plant_y": y, "next_y": yn, "observation": observation, "reference": reference,
-                    "d": disturbance, "previous_u": previous.copy(), "u": action.copy(), "trajectory_id": trajectory, "time": condition["time"][step]}
-                for key, value in record.items(): rows[key].append(value)
-                diagnostics.append(diagnostic); diagnostic_bytes += size; completed += 1; previous = action.copy()
-            summaries.append({"trajectory_id": trajectory, "requested_steps": condition["steps"], "completed_steps": completed, "status": "completed"})
-            if journal:
-                journal.commit(index, condition, _rows_arrays({key: values[-completed:] for key, values in rows.items()}, spec),
-                               diagnostics[-completed:])
-            context.progress("external_expert_collection", trajectory=trajectory, completed_trajectories=len(summaries), samples=len(rows["time"]))
+                xn = _bounded(plant.step(action, disturbance), i.states, "next state at Plant subtick")
+                yn = _bounded(plant.output(), i.outputs, "next output at Plant subtick")
+            diagnostic.update(trajectory_id=condition["trajectory_id"], step_index=step, time=condition["time"][step])
+            record = {"x": x, "next_x": xn, "plant_y": y, "next_y": yn, "observation": observation, "reference": reference,
+                      "d": disturbance, "previous_u": previous.copy(), "u": action.copy(),
+                      "trajectory_id": condition["trajectory_id"], "time": condition["time"][step]}
+            previous = action.copy()
+            self.tick, self.phase = None, "row_validated"
+            yield record, diagnostic
+
+    def close(self, shared_plant, shared_expert):
+        if self.steps is not None:
+            self.steps.close()
+            self.steps = None
+        if self.plant is not None and self.plant is not shared_plant:
+            self.plant.close()
+        if self.expert is not None and self.expert is not shared_expert:
+            self.expert.close()
+        self.plant = self.expert = None
+
+
+def _collected_rows(trajectories, spec):
+    rows = {key: [] for key in _ROW_KEYS}
+    diagnostics, summaries = [], []
+    for trajectory in trajectories:
+        for key in rows:
+            rows[key].extend(trajectory.rows[key])
+        diagnostics.extend(trajectory.diagnostics)
+        count = len(trajectory.diagnostics)
+        requested = trajectory.condition["steps"]
+        summaries.append({"trajectory_id": trajectory.condition["trajectory_id"], "requested_steps": requested,
+                          "completed_steps": count, "status": "completed" if count == requested else "partial" if count else "failed"})
+    return _rows_arrays(rows, spec), diagnostics, summaries
+
+
+def _collect_python(plant, expert, plan, context, journal=None):
+    from .expert_adapter import ExternalExpertAdapter
+    from .model_adapters import PythonCallableAdapter
+
+    conditions = plan["trajectories"]
+    callable_pair = type(plant) is PythonCallableAdapter and type(expert) is ExternalExpertAdapter
+    all_prefixes_first = callable_pair and len(conditions) <= _MAX_LIVE_CALLABLE_PAIRS
+    prefix = PrefixProbe()
+    prefix.report.update(mode="all_trajectories_before_remainders" if all_prefixes_first else prefix.report["mode"],
+                         max_live_callable_pairs=_MAX_LIVE_CALLABLE_PAIRS, all_prefixes_checked_before_remainders=False)
+    if not all_prefixes_first:
+        prefix.report["schedule_reason"] = "live_callable_pair_limit" if callable_pair else "adapter_requires_contiguous_trajectory"
+    equilibrium = {"status": "not_checked"}
+    trajectories = {}
+    current = None
+    expert_instances = [expert]
+    initial_invocations = getattr(expert, "source_invocations", 0)
+    valid_rows = diagnostic_bytes = completed = 0
+    try:
+        equilibrium = steady_targets(getattr(plant, "model", None), plan, context, expert.spec.get("input_rate_bounds"))
+        context.progress("collection_static_feasibility", equilibrium=equilibrium["status"],
+                         infeasible_steady_targets=[r["trajectory_id"] for r in equilibrium.get("conditions", [])
+                                                    if r["equilibrium"] == "infeasible"])
+        for prefix_sweep in ((True, False) if all_prefixes_first else (False,)):
+            for index, condition in enumerate(conditions):
+                trajectory_id, requested = condition["trajectory_id"], condition["steps"]
+                if index not in trajectories:
+                    current = trajectories[index] = _ExpertTrajectory(condition)
+                    context.check()
+                    restored = journal.load(index, condition) if journal else None
+                    if restored is not None:
+                        current.rows, current.diagnostics = restored
+                        current.restored = True
+                        valid_rows += len(current.diagnostics)
+                        diagnostic_bytes += sum(len(json.dumps(item, allow_nan=False).encode()) for item in current.diagnostics)
+                        for k in range(min(requested, prefix.report["max_prefix_steps"])):
+                            prefix.valid(k, requested, trajectory_id, context, restored=True)
+                    else:
+                        context.progress("feasibility_prefix_started", trajectory_id=trajectory_id,
+                                         planned_steps=min(requested, prefix.report["max_prefix_steps"]))
+                        if all_prefixes_first and index:
+                            current.plant, current.expert = plant.new_trajectory(), expert.new_trajectory()
+                            expert_instances.append(current.expert)
+                        else:
+                            current.plant, current.expert = plant, expert
+                        current.steps = current.advance(current.plant, current.expert, plan, context)
+                else:
+                    current = trajectories[index]
+                stop = min(requested, prefix.report["max_prefix_steps"]) if prefix_sweep else requested
+                while len(current.diagnostics) < stop:
+                    record, diagnostic = next(current.steps)
+                    size = len(json.dumps(diagnostic, allow_nan=False).encode())
+                    if diagnostic_bytes + size > plan["resource_boundary"]["max_diagnostic_bytes"]:
+                        raise ExpertFailure("Expert memory diagnostic budget exceeded")
+                    for key, value in record.items():
+                        current.rows[key].append(value)
+                    current.diagnostics.append(diagnostic)
+                    valid_rows += 1
+                    diagnostic_bytes += size
+                    prefix.valid(current.step, requested, trajectory_id, context)
+                if not prefix_sweep:
+                    context.check()
+                    if journal:
+                        journal.commit(index, condition, _rows_arrays(current.rows, expert.spec), current.diagnostics)
+                    current.committed = True
+                    completed += 1
+                    current.close(plant, expert)
+                    if not current.restored:
+                        context.progress("external_expert_collection", trajectory=trajectory_id,
+                                         completed_trajectories=completed, samples=valid_rows)
+                elif len(current.diagnostics) == requested:
+                    current.close(plant, expert)
+            if prefix_sweep:
+                prefix.report["all_prefixes_checked_before_remainders"] = True
+                context.progress("feasibility_all_prefixes_checked", total_trajectories=len(conditions),
+                                 valid_prefix_rows=prefix.report["valid_prefix_rows"])
     except Exception as error:
-        completed = sum(value == trajectory for value in rows["trajectory_id"])
-        after_completed = bool(summaries and summaries[-1]["trajectory_id"] == trajectory and summaries[-1]["status"] == "completed")
-        if not after_completed: summaries.append({"trajectory_id": trajectory, "completed_steps": completed, "status": "partial" if completed else "failed"})
-        report = {"status": "partial" if rows["time"] else "failed", "trajectories": summaries,
-            "failure": {"trajectory_id": trajectory, "step_index": completed, "phase": "after_completed_trajectory" if after_completed else "reset_or_control_step", "type": type(error).__name__, "message": str(error), "expert_status": getattr(error, "status", None)},
-            "valid_rows": len(rows["time"]), "failure_policy": "stop", "later_trajectories_started": False}
+        arrays, diagnostics, summaries = _collected_rows(trajectories.values(), expert.spec)
+        trajectory_id = current.condition["trajectory_id"] if current else None
+        count = len(current.diagnostics) if current else None
+        report = {"status": "partial" if valid_rows else "failed", "trajectories": summaries,
+                  "feasibility_probe": prefix.report, "steady_target_check": equilibrium,
+                  "failure": {"trajectory_id": trajectory_id, "step_index": count,
+                              "phase": "before_first_trajectory" if current is None else
+                                       "after_completed_trajectory" if current.committed else "reset_or_control_step",
+                              "type": type(error).__name__, "message": str(error), "expert_status": getattr(error, "status", None),
+                              "operation_phase": current.phase if current else "static_feasibility",
+                              "plant_subtick_index": current.tick if current else None,
+                              "control_time": current.step * expert.spec["control_period"] if current and current.step is not None else None,
+                              "during_prefix": bool(current and count < min(current.condition["steps"], prefix.report["max_prefix_steps"]))},
+                  "valid_rows": valid_rows, "failure_policy": "stop",
+                  "later_trajectories_started": bool(current and any(row.condition["trajectory_id"] > trajectory_id for row in trajectories.values()))}
+        if hasattr(expert, "source_invocations"):
+            report["expert_source_invocations_this_attempt"] = sum(actor.source_invocations for actor in expert_instances) - initial_invocations
         if hasattr(error, "bound_violations"):
             report["failure"]["observed_bound_violations"] = error.bound_violations
-        if hasattr(expert, "source_invocations"):
-            report["expert_source_invocations_this_attempt"] = expert.source_invocations
         kind = ExpertCollectionCancelled if isinstance(error, Cancelled) else ExpertCollectionStopped
-        stopped = kind(str(error), _rows_arrays(rows, spec), report, diagnostics)
-        raise stopped from error
-    return {"status": "completed", "arrays": _rows_arrays(rows, spec), "diagnostics": diagnostics,
-        "report": {"status": "completed", "trajectories": summaries, "valid_rows": len(rows["time"]), "failure_policy": "stop", "expert": expert.describe(),
-            "plant": plant.describe(), "plant_subticks_per_control": plan["plant_substeps"], "control_period": plan["control_period"], "plant_dt": i.sample_time}}
+        raise kind(str(error), arrays, report, diagnostics) from error
+    finally:
+        for trajectory in trajectories.values():
+            trajectory.close(plant, expert)
+    arrays, diagnostics, summaries = _collected_rows(trajectories.values(), expert.spec)
+    expert_report = expert.describe()
+    if all_prefixes_first:
+        expert_report.update(valid_policy_calls=sum(actor.calls for actor in expert_instances),
+                             source_invocations_this_adapter=sum(actor.source_invocations for actor in expert_instances),
+                             resets=sum(actor.resets for actor in expert_instances))
+    return {"status": "completed", "arrays": arrays, "diagnostics": diagnostics,
+            "report": {"status": "completed", "trajectories": summaries, "valid_rows": valid_rows, "failure_policy": "stop",
+                       "expert": expert_report, "feasibility_probe": prefix.report, "steady_target_check": equilibrium,
+                       "plant": plant.describe(), "plant_subticks_per_control": plan["plant_substeps"],
+                       "control_period": plan["control_period"], "plant_dt": plant.interface.sample_time}}
 
 
 def _matlab_phase(workspace, expert_spec, expert_source, expert_meta, expert_material, plant_spec, plant_source, plant_meta, plant_material, plan, context):
@@ -301,6 +427,8 @@ def _matlab_phase(workspace, expert_spec, expert_source, expert_meta, expert_mat
 def prepare_collection(physical, spec, plant_spec, config):
     """Validate the exact run configuration without executing the expert or Plant."""
     plan = build_expert_collection_plan(physical, spec, config)
+    if plant_spec:
+        check_initial_outputs(ModelInterface.parse(plan["interface"]), plant_spec.get("C"), plan["trajectories"])
     interface, source_mapping = expert_data_interface(spec, config)
     matlab_expert = spec["backend"] == "matlab_function"
     matlab_plant = plant_spec is not None and plant_spec["backend"] in {"matlab_function", "simulink"}

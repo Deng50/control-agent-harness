@@ -20,6 +20,18 @@ class ExpertFailure(RuntimeError):
         self.status = status
 
 
+def check_expert_bounds(value, variables, lower, upper, message):
+    outside = (value < lower - 1e-12) | (value > upper + 1e-12)
+    if outside.any():
+        error = ExpertFailure(message)
+        error.bound_violations = [
+            {"signal": variables[k].name, "unit": variables[k].unit, "value": float(value[k]),
+             "lower": float(lower[k]), "upper": float(upper[k]),
+             "excess": float(max(lower[k] - value[k], value[k] - upper[k]))}
+            for k in np.flatnonzero(outside)]
+        raise error
+
+
 def _finite_json(value, label, *, max_bytes=65536):
     try:
         text = json.dumps(value, allow_nan=False, ensure_ascii=False)
@@ -127,13 +139,23 @@ def validate_python_expert_source(root, spec, expected_files):
 
 class ExternalExpertAdapter:
     def __init__(self, root, spec, *, expected_file_hashes):
-        self.spec = validate_expert_spec(spec)
-        if self.spec["backend"] != "python_callable": raise ContractError("Use the fixed native batch for MATLAB experts")
-        self.interface = ModelInterface.parse(self.spec["interface"])
-        self.source_support = validate_python_expert_source(root, self.spec, expected_file_hashes)
-        self.store = _CodeStore(root, self.spec["source_file"], expected_file_hashes)
+        spec = validate_expert_spec(spec)
+        if spec["backend"] != "python_callable": raise ContractError("Use the fixed native batch for MATLAB experts")
+        self._bind_source(spec, ModelInterface.parse(spec["interface"]),
+                          validate_python_expert_source(root, spec, expected_file_hashes),
+                          _CodeStore(root, spec["source_file"], expected_file_hashes))
+
+    def _bind_source(self, spec, interface, source_support, store):
+        self.spec, self.interface, self.source_support, self.store = spec, interface, source_support, store
+        self.function = None
         self.runtime = None; self.memory = None; self.calls = 0; self.resets = 0; self._failed = False
         self.source_invocations = 0
+
+    def new_trajectory(self):
+        """Start with independent memory, entrypoint and loader on the next reset."""
+        other = ExternalExpertAdapter.__new__(ExternalExpertAdapter)
+        other._bind_source(self.spec, self.interface, self.source_support, self.store)
+        return other
 
     def reset(self):
         if self.runtime is not None: self.runtime.close()
@@ -175,10 +197,12 @@ class ExternalExpertAdapter:
             action = np.empty(self.interface.nu, dtype=np.float64)
             for mapping in self.spec["action_mapping"]: action[mapping["plant_control_index"]] = first[0][mapping["action_index"]]
             low, high = np.array([v.lower for v in self.interface.controls]), np.array([v.upper for v in self.interface.controls])
-            if np.any(action < low - 1e-12) or np.any(action > high + 1e-12): raise ExpertFailure("Expert action violates declared amplitude bounds; action was not clamped")
+            check_expert_bounds(action, self.interface.controls, low, high,
+                                "Expert action violates declared amplitude bounds; action was not clamped")
             if "input_rate_bounds" in self.spec:
                 rate = np.asarray(self.spec["input_rate_bounds"]); delta = action - previous
-                if np.any(delta < rate[:, 0] - 1e-12) or np.any(delta > rate[:, 1] + 1e-12): raise ExpertFailure("Expert action violates declared per-update rate bounds; action was not clamped")
+                check_expert_bounds(delta, self.interface.controls, rate[:, 0], rate[:, 1],
+                                    "Expert action violates declared per-update rate bounds; action was not clamped")
             before = copy.deepcopy(self.memory); self.memory = copy.deepcopy(first[1]); self.calls += 1
             return action.copy(), {"status": "ok", "memory_before": before, "memory_after": copy.deepcopy(self.memory), "repeated_and_fresh_calls_checked": True}
         except Exception:
@@ -195,7 +219,7 @@ class ExternalExpertAdapter:
 
     def close(self):
         if self.runtime is not None: self.runtime.close(); self.runtime = None
-        self.memory = None
+        self.memory = self.function = None
 
 
 def load_external_expert(snapshot_root, spec, *, expected_file_hashes):
