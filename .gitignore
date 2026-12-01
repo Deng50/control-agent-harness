@@ -61,5 +61,6 @@ test-output/
 # Commit only the deliberately sanitized, portable numerical summary.
 /docs/*.json
 !/docs/validation-summary.json
+!/docs/portable-workflows.json
 /docs/web-*.png
 /docs/web-*.jpg

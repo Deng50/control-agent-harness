@@ -1,0 +1,69 @@
+{
+  "status": "passed",
+  "checked": [
+    {
+      "role": "model",
+      "skill": "train-object-model",
+      "reference": "controlkit/table.py",
+      "sha256": "a283ac315e047ab8a36048e6fe37f31ebceb2a3feb5311a1adf5dcc57209dde7"
+    },
+    {
+      "role": "controller",
+      "skill": "design-and-tune-mpc",
+      "reference": "controlkit/prediction.py",
+      "sha256": "7ce09d39a1acdb5bae4ea131dc5d03e0361b4a3562ae08bfda77ea3c1a7c1977"
+    },
+    {
+      "role": "lightweight",
+      "skill": "distill-controller",
+      "reference": "controlkit/policy.py",
+      "sha256": "fcd5274b189a4a724d83bf82bb91c9ee569782cc2b6833e3cee84063393e6687"
+    }
+  ],
+  "jobs": [
+    {
+      "role": "model",
+      "operation": "register_material",
+      "status": "verified",
+      "artifact": "material"
+    },
+    {
+      "role": "model",
+      "operation": "prepare_supervised_dataset",
+      "status": "verified",
+      "artifact": "supervised_dataset"
+    },
+    {
+      "role": "model",
+      "operation": "train_supervised",
+      "status": "verified",
+      "artifact": "supervised_model"
+    },
+    {
+      "role": "controller",
+      "operation": "synthesize_mpc",
+      "status": "verified",
+      "artifact": "controller_design"
+    },
+    {
+      "role": "lightweight",
+      "operation": "register_material",
+      "status": "verified",
+      "artifact": "material"
+    },
+    {
+      "role": "lightweight",
+      "operation": "import_expert_data",
+      "status": "verified",
+      "artifact": "external_expert_dataset"
+    },
+    {
+      "role": "lightweight",
+      "operation": "train_external_imitation",
+      "status": "verified",
+      "artifact": "external_imitation_policy"
+    }
+  ],
+  "fixtures": "synthetic",
+  "apiCalls": "local Harness, no language model"
+}

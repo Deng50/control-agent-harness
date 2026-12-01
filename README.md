@@ -1,6 +1,6 @@
 # 控制工程智能体平台
 
-**安装到已有 DeepSeek Harness** 可以直接下载 [Windows 插件发行包](release/control-plugins-1.0.0-windows-x64.zip)，解压后运行 `Install-ControlPlugins.cmd`。默认安装三个角色，也可按需选择 `model`、`controller` 或 `lightweight`。固定宿主版本、MATLAB 许可要求、离线安装和恢复命令见[插件安装手册](docs/portable-plugins.md)。下文的仓库启动脚本仍供整仓开发环境使用。
+**安装到已有 DeepSeek Harness** 可以直接下载 [Windows 插件发行包](release/control-plugins-1.0.0-windows-x64.zip)，解压后运行 `Install-ControlPlugins.cmd`。默认安装三个角色，也可按需选择 `model`、`controller` 或 `lightweight`。固定宿主版本、MATLAB 许可要求、离线安装和恢复命令见[插件安装手册](docs/portable-plugins.md)，本版测试环境和结果见[发行验收记录](docs/portable-acceptance.md)。下文的仓库启动脚本仍供整仓开发环境使用。
 
 基于固定版本的 DeepSeek Harness，以三个专业入口和共享 Cordis 插件提供对象采数与 NN、实车格式数据训练、受限条件 ODE PINN、MPC 仅设计与偏好调参、外部专家模仿和受限 PGAC。原四个仓库保留；固定上游内核不作修改。Python 和 MATLAB 适配器执行领域计算，Harness 负责会话、技能、工具、规划、子智能体、人机命令、作业、附件与沙箱。
 
